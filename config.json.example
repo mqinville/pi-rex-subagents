@@ -1,6 +1,7 @@
 {
   "status": {
-    "enabled": true
+    "enabled": true,
+    "longToolSeconds": 180
   },
   "layout": {
     "direction": "columns",

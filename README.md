@@ -103,6 +103,21 @@ subagent_interrupt({ name: "researcher", message: "Skip /tmp; search only the re
 - **Nothing to interrupt.** An idle sub-agent gets no Escape; a given `message` is still delivered as a normal steer, and the result says so. A sub-agent waiting on `ask_question` is refused (answer it instead), and so is a finished one (`subagent_message` resumes it).
 - **Limits.** Only your own running sub-agents, by name. Sub-agents it spawned itself keep running. Claude Code sub-agents (`cli: claude`) are refused, since the stop can't be confirmed for them. It is never called automatically.
 
+### Long-running tool calls
+
+When one tool call of a sub-agent runs longer than `status.longToolSeconds` (default 180), the parent gets one `subagent_status` message with the sub-agent's name, the tool, how long it has run and a short preview of its arguments:
+
+```
+researcher: bash running for 3m — cd /tmp && timeout 240 git clone … ; grep -rln … .
+```
+
+- **Only a notice.** Nothing is killed or interrupted. The message tells the parent to look at the call before deciding, since it may be intentional (a dev server, a watch command). It names `subagent_status` and `subagent_interrupt` only if the parent has those tools.
+- **Once per call.** It isn't repeated while the call keeps running, or after `/reload` or a restart. Each call is timed on its own, so parallel calls can't hide a hung one.
+- **Widget.** The row shows `! … long-running · bash 5m` until the call ends. The end of the call doesn't wake the parent.
+- **Exceptions.** `interactive` agents are only marked in the widget. `ask_user_question` is exempt because it waits for a person (`WAITING_TOOLS` in `tool-calls.ts`). `cli: claude` agents report no activity, so they never alert.
+
+The preview is at most 120 characters and is stored in the sub-agent's activity file, under the session's artifacts folder. It can contain anything the command contains.
+
 ### ask_question
 
 A sub-agent can ask its orchestrator one question. When the choice is between known alternatives it passes 2–4 suggested answers as `options` (`label`, optional `description`, recommended first); an open question leaves them out. The session **stays open** (parked as `waiting`). Sub-agents always ask the parent, never the user directly.
@@ -215,7 +230,7 @@ You are a specialized agent that does X...
 | `session-mode` | string | `standalone` (default), `lineage-only`, or `fork` |
 | `system-prompt` | string | `append` or `replace`: pass the body as `--append-system-prompt` / `--system-prompt`. If omitted, the body is prepended to the task instead |
 | `auto-exit` | boolean | Shut down once the agent has finished (see below) |
-| `interactive` | boolean | Whether stall/recovery transitions wake the parent |
+| `interactive` | boolean | If `true`, stall/recovery notices and long-tool alerts don't wake the parent |
 | `cwd` | string | Default working directory |
 | `disable-model-invocation` | boolean | Hide from `subagents_list`; still spawnable by explicit name |
 | `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi |
@@ -244,7 +259,7 @@ Copy `config.json.example` to `config.json` in the package root (it is gitignore
 
 ```json
 {
-  "status": { "enabled": true },
+  "status": { "enabled": true, "longToolSeconds": 180 },
   "layout": {
     "direction": "columns",
     "bounds": [0.04, 0.06, 0.92, 0.82],
@@ -259,7 +274,8 @@ Copy `config.json.example` to `config.json` in the package root (it is gitignore
 
 | Key | Meaning |
 | --- | --- |
-| `status.enabled` | Live status classification in the widget and stall/recovery notices |
+| `status.enabled` | Live status classification in the widget, stall/recovery notices and long-tool alerts |
+| `status.longToolSeconds` | Alert the parent when one tool call runs longer than this many seconds (default `180`, `0` turns it off). See [Long-running tool calls](#long-running-tool-calls) |
 | `layout.direction` | `columns` (default) or `rows` inside the floating layer |
 | `layout.bounds` | Default position and size of the floating layer, `[x, y, w, h]` as fractions of the window |
 | `layout.enlargedBounds` | Rect used by `/subagents-view enlarge` |

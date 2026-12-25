@@ -402,23 +402,24 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_execution_start", (event) => {
-    recorder.toolExecutionStart((event as any).toolCallId, (event as any).toolName);
+    const e = event as any;
+    recorder.toolExecutionStart(e.toolCallId, e.toolName, e.args, e.parentToolCallId);
   });
 
-  pi.on("tool_call", (event) => {
-    recorder.toolCall((event as any).toolCallId, (event as any).toolName);
+  pi.on("tool_call", () => {
+    recorder.toolCall();
   });
 
-  pi.on("tool_execution_update", (event) => {
-    recorder.toolExecutionUpdate((event as any).toolCallId, (event as any).toolName);
+  pi.on("tool_execution_update", () => {
+    recorder.toolExecutionUpdate();
   });
 
-  pi.on("tool_result", (event) => {
-    recorder.toolResult((event as any).toolCallId, (event as any).toolName);
+  pi.on("tool_result", () => {
+    recorder.toolResult();
   });
 
   pi.on("tool_execution_end", (event) => {
-    recorder.toolExecutionEnd((event as any).toolCallId, (event as any).toolName);
+    recorder.toolExecutionEnd((event as any).toolCallId);
   });
 
   pi.on("session_shutdown", (event) => {

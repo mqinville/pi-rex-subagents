@@ -89,6 +89,7 @@ import {
   classifyStatus,
   createStatusState,
   forceStatusAfterInterrupt,
+  formatElapsedDuration,
   formatStatusAggregate,
   formatTransitionLine,
   observeStatus,
@@ -100,6 +101,8 @@ import {
   type ActivityReadResult,
   type SubagentActivityState,
 } from "./activity.ts";
+import { findLongToolCalls, toolCallKey, type InFlightToolCall } from "./tool-calls.ts";
+import { formatLongToolAdvice, formatLongToolLine, type LongToolAlert } from "./long-tool-alert.ts";
 
 /** Absolute path to `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
 const SUBAGENTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -738,6 +741,12 @@ function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
   return ` stalled${detail}${duration} `;
 }
 
+/** Calls of this subagent past `status.longToolSeconds`, oldest first. */
+function longToolCalls(running: RunningSubagent, now: number): InFlightToolCall[] {
+  if (!statusConfig.enabled || !running.activityRead?.ok) return [];
+  return findLongToolCalls(running.activity?.toolCalls, statusConfig.longToolSeconds, now);
+}
+
 function resolveResultPresentation(
   result: Pick<
     SubagentResult,
@@ -849,6 +858,8 @@ interface RunningSubagent {
   interactive: boolean;
   /** When this module last delivered an ask_question from it (not persisted). */
   askedAt?: number;
+  /** Calls in flight that the parent was already alerted about (`toolCallKey`). */
+  reportedToolCalls?: Set<string>;
 }
 
 /** All currently running subagents, keyed by id. */
@@ -993,14 +1004,18 @@ function renderSubagentWidgetLines(
   for (const agent of agents) {
     const elapsed = formatElapsedMMSS(agent.startTime);
     const agentTag = agent.agent ? ` (${agent.agent})` : "";
-    const snapshot = classifyStatus(agent.statusState, Date.now());
-    const icon = widgetIcon(snapshot.kind);
+    const now = Date.now();
+    const snapshot = classifyStatus(agent.statusState, now);
+    const longCall = longToolCalls(agent, now)[0];
+    const icon = longCall ? `${ICON_YELLOW}!${RST}` : widgetIcon(snapshot.kind);
     const left = ` ${icon} ${elapsed}  ${agent.name}${agentTag} `;
-    const right = statusConfig.enabled
-      ? formatWidgetRightLabel(snapshot)
-      : agent.cli === "claude"
-        ? " running… "
-        : " starting… ";
+    const right = longCall
+      ? ` long-running · ${longCall.toolName} ${formatElapsedDuration(now - longCall.startedAt)} `
+      : statusConfig.enabled
+        ? formatWidgetRightLabel(snapshot)
+        : agent.cli === "claude"
+          ? " running… "
+          : " starting… ";
 
     lines.push(borderLine(left, right, width));
   }
@@ -1480,6 +1495,83 @@ async function handleSubagentInterrupt(
   };
 }
 
+/** Long calls the parent has not heard about yet. Forgets reported calls that ended. */
+function takeNewLongToolCalls(running: RunningSubagent, now: number): LongToolAlert[] {
+  if (!running.activityRead?.ok) return [];
+  const inFlight = new Set((running.activity?.toolCalls ?? []).map(toolCallKey));
+  const reported = new Set([...(running.reportedToolCalls ?? [])].filter((key) => inFlight.has(key)));
+  running.reportedToolCalls = reported;
+
+  // Interactive subagents never wake the parent; the widget still marks them.
+  if (running.interactive) return [];
+  const fresh = longToolCalls(running, now).filter((call) => !reported.has(toolCallKey(call)));
+  // A child that was killed mid-call can't clear it from its activity file.
+  if (fresh.length === 0 || readExitCodeFile(running.exitCodeFile) !== null) return [];
+  for (const call of fresh) reported.add(toolCallKey(call));
+  return fresh.map((call) => ({ name: running.name, blockId: running.blockId, call }));
+}
+
+/** One message for all new long calls, listing every one: each is reported only once. */
+function sendLongToolAlert(pi: ExtensionAPI, alerts: LongToolAlert[], now: number): void {
+  const lines = alerts.map(({ name, call }) => formatLongToolLine(name, call, now));
+  const advice = formatLongToolAdvice(alerts, new Set(pi.getActiveTools()));
+  pi.sendMessage(
+    {
+      customType: "subagent_status",
+      content: `Long-running tool call:\n${lines.map((line) => `• ${line}`).join("\n")}\n\n${advice}`,
+      display: true,
+      details: { lines, overflow: 0, advice },
+    },
+    { triggerTurn: true, deliverAs: "steer" },
+  );
+}
+
+/** One pass over the running subagents: refresh their state and notify the parent of changes. */
+function checkSubagentStatus(pi: ExtensionAPI, now = Date.now()): void {
+  const transitionLines: string[] = [];
+  const longToolAlerts: LongToolAlert[] = [];
+  let shouldRefreshWidget = false;
+
+  for (const running of runningSubagents.values()) {
+    observeRunningSubagent(running, now);
+    const { nextState, snapshot, transition } = advanceStatusState(running.statusState, now);
+    if (nextState.currentKind !== running.statusState.currentKind) {
+      shouldRefreshWidget = true;
+    }
+    running.statusState = nextState;
+
+    // Interactive subagents (long-running, user-driven) intentionally don't
+    // wake the parent session on stalled/recovered transitions — the user is
+    // working in the subagent's pane, and a steer message here would burn an
+    // orchestrator turn on a no-op "still waiting" ping. Widget still updates.
+    if (transition && !running.interactive) {
+      transitionLines.push(formatTransitionLine(running.name, snapshot, transition));
+    }
+    longToolAlerts.push(...takeNewLongToolCalls(running, now));
+  }
+
+  if (shouldRefreshWidget) updateWidget();
+
+  if (transitionLines.length > 0) {
+    const capped = capStatusLines(transitionLines, statusConfig.lineLimit);
+    pi.sendMessage(
+      {
+        customType: "subagent_status",
+        content: formatStatusAggregate(transitionLines, statusConfig.lineLimit),
+        display: true,
+        details: { lines: capped.visibleLines, overflow: capped.overflow },
+      },
+      { triggerTurn: true, deliverAs: "steer" },
+    );
+  }
+
+  if (longToolAlerts.length > 0) {
+    persistSessionState(); // before sending, so a reload can't repeat it
+    updateWidget();
+    sendLongToolAlert(pi, longToolAlerts, now);
+  }
+}
+
 function startStatusRefresh(pi: ExtensionAPI) {
   if (!statusConfig.enabled || statusInterval) return;
 
@@ -1493,41 +1585,7 @@ function startStatusRefresh(pi: ExtensionAPI) {
       return;
     }
 
-    const transitionLines: string[] = [];
-    const now = Date.now();
-    let shouldRefreshWidget = false;
-
-    for (const running of runningSubagents.values()) {
-      observeRunningSubagent(running, now);
-      const { nextState, snapshot, transition } = advanceStatusState(running.statusState, now);
-      if (nextState.currentKind !== running.statusState.currentKind) {
-        shouldRefreshWidget = true;
-      }
-      running.statusState = nextState;
-
-      // Interactive subagents (long-running, user-driven) intentionally don't
-      // wake the parent session on stalled/recovered transitions — the user is
-      // working in the subagent's pane, and a steer message here would burn an
-      // orchestrator turn on a no-op "still waiting" ping. Widget still updates.
-      if (transition && !running.interactive) {
-        transitionLines.push(formatTransitionLine(running.name, snapshot, transition));
-      }
-    }
-
-    if (shouldRefreshWidget) updateWidget();
-
-    if (transitionLines.length > 0) {
-      const capped = capStatusLines(transitionLines, statusConfig.lineLimit);
-      pi.sendMessage(
-        {
-          customType: "subagent_status",
-          content: formatStatusAggregate(transitionLines, statusConfig.lineLimit),
-          display: true,
-          details: { lines: capped.visibleLines, overflow: capped.overflow },
-        },
-        { triggerTurn: true, deliverAs: "steer" },
-      );
-    }
+    checkSubagentStatus(pi);
   }, 1000);
 
   (globalThis as any)[STATUS_INTERVAL_KEY] = statusInterval;
@@ -2569,6 +2627,7 @@ function toPersisted(r: RunningSubagent): PersistedSubagent {
     interactive: r.interactive,
     entryCountBefore: r.entryCountBefore,
     resumedSessionId: r.resumedSessionId,
+    ...(r.reportedToolCalls?.size ? { reportedToolCalls: [...r.reportedToolCalls] } : {}),
   };
 }
 
@@ -2591,6 +2650,7 @@ function fromPersisted(p: PersistedSubagent): RunningSubagent {
     interactive: p.interactive,
     entryCountBefore: p.entryCountBefore,
     resumedSessionId: p.resumedSessionId,
+    reportedToolCalls: new Set(p.reportedToolCalls ?? []),
     statusState: createStatusState({ source: p.cli === "claude" ? "claude" : "pi", startTimeMs: p.startTime }),
   };
 }
@@ -3001,6 +3061,10 @@ export const __test__ = {
   buildLaunchScript,
   formatWidgetRightLabel,
   observeRunningSubagent,
+  checkSubagentStatus,
+  statusConfig,
+  toPersisted,
+  fromPersisted,
   getToolExtensionPath,
   resolveToolExtensions,
   resolveRunningByName,
@@ -3988,6 +4052,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     const details = message.details as any;
     const lines = Array.isArray(details?.lines) ? details.lines : [];
     const overflow = typeof details?.overflow === "number" ? details.overflow : 0;
+    const advice = typeof details?.advice === "string" ? details.advice : "";
     if (lines.length === 0 && overflow === 0) return undefined;
 
     return {
@@ -4002,6 +4067,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         if (overflow > 0) {
           contentLines.push(theme.fg("muted", `+${overflow} more running.`));
         }
+        if (advice && options.expanded) contentLines.push("", theme.fg("muted", advice));
         if (!options.expanded) {
           contentLines.push(theme.fg("muted", keyHint("app.tools.expand", "to expand")));
         }

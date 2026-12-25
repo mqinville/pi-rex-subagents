@@ -138,6 +138,8 @@ export interface PersistedSubagent {
   /** Set for resumed runs: entries that existed before the resume. */
   entryCountBefore?: number;
   resumedSessionId?: string;
+  /** Long tool calls the parent was already alerted about (`toolCallKey`). */
+  reportedToolCalls?: string[];
 }
 
 export interface PersistedFailed {

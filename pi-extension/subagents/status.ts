@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 export const SNAPSHOT_STALLED_AFTER_MS = 60_000;
 export const DEFAULT_STATUS_LINE_LIMIT = 4;
+export const DEFAULT_LONG_TOOL_SECONDS = 180;
 export const MAX_STATUS_NAME_LENGTH = 72;
 export const MAX_STATUS_LINE_LENGTH = 120;
 
@@ -20,6 +21,8 @@ export type StatusActivityPhase = "starting" | "active" | "waiting" | "done";
 export interface StatusConfig {
   enabled: boolean;
   lineLimit: number;
+  /** Alert the parent when one tool call runs longer than this. 0 turns it off. */
+  longToolSeconds: number;
 }
 
 export type StatusObservation =
@@ -101,6 +104,14 @@ function requireBoolean(value: unknown, source: string, fieldName: string): bool
   return value;
 }
 
+function parseLongToolSeconds(value: unknown, source: string): number {
+  if (value === undefined) return DEFAULT_LONG_TOOL_SECONDS;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    invalidStatusConfig(source, "status.longToolSeconds must be a number of seconds, 0 or more (0 turns the alert off)");
+  }
+  return value;
+}
+
 function rejectUnsupportedKeys(
   value: Record<string, unknown>,
   allowedKeys: string[],
@@ -140,12 +151,13 @@ function activityLabel(snapshot: Pick<StatusSnapshot, "activityLabel" | "activeS
 export function parseStatusConfig(rawConfig: unknown, source = "config.json"): StatusConfig {
   const config = requireObject(rawConfig, source, "root");
   const status = requireObject(config.status, source, "status");
-  rejectUnsupportedKeys(status, ["enabled"], source, "status");
+  rejectUnsupportedKeys(status, ["enabled", "longToolSeconds"], source, "status");
   const enabled = requireBoolean(status.enabled, source, "status.enabled");
 
   return {
     enabled,
     lineLimit: DEFAULT_STATUS_LINE_LIMIT,
+    longToolSeconds: parseLongToolSeconds(status.longToolSeconds, source),
   };
 }
 

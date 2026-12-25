@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { InFlightToolCalls, MAX_TOOL_FIELD_LENGTH, type InFlightToolCall } from "./tool-calls.ts";
 
 export type SubagentActivityPhase = "starting" | "active" | "waiting" | "done";
 export type SubagentActivityScope = "agent" | "turn" | "provider" | "streaming" | "tool";
@@ -40,10 +41,13 @@ export interface SubagentActivityState {
   waitingSince?: number;
   turnIndex?: number;
   messageEventType?: string;
+  /** The oldest call in flight, or the last one that ran. */
   toolCallId?: string;
   toolName?: string;
   toolStartedAt?: number;
   toolEndedAt?: number;
+  /** Every call in flight, oldest first. Absent in files from older versions. */
+  toolCalls?: InFlightToolCall[];
 }
 
 export type ActivityReadResult =
@@ -64,11 +68,11 @@ export interface SubagentActivityRecorder {
   beforeProviderRequest(): void;
   afterProviderResponse(): void;
   messageUpdate(messageEventType?: string): void;
-  toolExecutionStart(toolCallId?: string, toolName?: string): void;
-  toolCall(toolCallId?: string, toolName?: string): void;
-  toolExecutionUpdate(toolCallId?: string, toolName?: string): void;
-  toolResult(toolCallId?: string, toolName?: string): void;
-  toolExecutionEnd(toolCallId?: string, toolName?: string): void;
+  toolExecutionStart(toolCallId?: string, toolName?: string, args?: unknown, parentToolCallId?: string): void;
+  toolCall(): void;
+  toolExecutionUpdate(): void;
+  toolResult(): void;
+  toolExecutionEnd(toolCallId?: string): void;
   askQuestion(): void;
   sessionShutdown(reason: SubagentShutdownReason): void;
 }
@@ -96,7 +100,7 @@ const KNOWN_EVENTS = new Set<SubagentActivityEvent>([
   "ask_question",
   "session_shutdown",
 ]);
-const MAX_ACTIVITY_STRING_LENGTH = 200;
+const MAX_ACTIVITY_STRING_LENGTH = MAX_TOOL_FIELD_LENGTH;
 
 export function getSubagentActivityFile(artifactDir: string, runningChildId: string): string {
   return join(artifactDir, "subagent-activity", `${runningChildId}.json`);
@@ -135,6 +139,26 @@ function validateOptionalActivityString(object: Record<string, unknown>, fieldNa
   if (typeof value !== "string") return `${fieldName} must be a string when present`;
   if (/\r|\n/.test(value)) return `${fieldName} must not contain newlines`;
   return value.length <= MAX_ACTIVITY_STRING_LENGTH ? null : `${fieldName} is too long`;
+}
+
+function validateToolCalls(value: unknown): string | null {
+  if (value == null) return null;
+  if (!Array.isArray(value)) return "toolCalls must be an array when present";
+  for (const item of value) {
+    const call = requireObject(item);
+    if (!call) return "toolCalls must contain objects";
+    if (typeof call.toolCallId !== "string" || typeof call.toolName !== "string") {
+      return "toolCalls need a toolCallId and a toolName";
+    }
+    const error = [
+      validateFiniteNumber(call, "startedAt"),
+      validateOptionalActivityString(call, "toolCallId"),
+      validateOptionalActivityString(call, "toolName"),
+      validateOptionalActivityString(call, "argsPreview"),
+    ].find((e) => e != null);
+    if (error) return `toolCalls: ${error}`;
+  }
+  return null;
 }
 
 function invalidActivity(error: string): ActivityReadResult {
@@ -176,6 +200,7 @@ function validateActivity(value: unknown, expectedRunningChildId: string): Activ
     validateOptionalActivityString(object, "messageEventType"),
     validateOptionalActivityString(object, "toolCallId"),
     validateOptionalActivityString(object, "toolName"),
+    validateToolCalls(object.toolCalls),
   ].find((error) => error != null);
   if (validationError) return invalidActivity(validationError);
 
@@ -310,7 +335,9 @@ export function createSubagentActivityRecorder(params: {
     turnActive: false,
     providerActive: false,
     toolActive: false,
+    toolCalls: [],
   };
+  const calls = new InFlightToolCalls();
 
   let disabled = false;
   let failureCount = 0;
@@ -373,9 +400,29 @@ export function createSubagentActivityRecorder(params: {
     else scheduleFlush();
   }
 
+  /** Copy the calls in flight into the snapshot, and show the oldest as the current tool. */
+  function syncToolCalls(current: SubagentActivityState, observedAt: number): void {
+    current.toolCalls = calls.list();
+    const oldest = current.toolCalls[0];
+    current.toolActive = oldest != null;
+    if (!oldest) return refreshActiveScope(current);
+    current.toolCallId = oldest.toolCallId;
+    current.toolName = oldest.toolName;
+    current.toolStartedAt = oldest.startedAt;
+    markActive(current, "tool", observedAt);
+    current.activeSince = oldest.startedAt;
+  }
+
+  function clearToolCalls(current: SubagentActivityState): void {
+    calls.clear();
+    current.toolCalls = [];
+    current.toolActive = false;
+  }
+
   function markDone(latestEvent: SubagentActivityEvent): void {
     record(latestEvent, (current) => {
       current.phase = "done";
+      clearToolCalls(current);
       clearActiveState(current);
       delete current.waitingSince;
     }, "immediate");
@@ -386,6 +433,7 @@ export function createSubagentActivityRecorder(params: {
     sessionStart() {
       record("session_start", (current) => {
         current.phase = "starting";
+        clearToolCalls(current);
         clearActiveState(current);
         delete current.waitingSince;
       }, "immediate");
@@ -407,6 +455,7 @@ export function createSubagentActivityRecorder(params: {
     },
     agentEndWaiting() {
       record("agent_end", (current, observedAt) => {
+        clearToolCalls(current);
         clearActiveState(current);
         current.phase = "waiting";
         current.waitingSince = observedAt;
@@ -427,7 +476,7 @@ export function createSubagentActivityRecorder(params: {
       record("turn_end", (current) => {
         current.turnActive = false;
         current.providerActive = false;
-        current.toolActive = false;
+        clearToolCalls(current); // pi ends a turn only after all its calls ended
         if (turnIndex != null) current.turnIndex = turnIndex;
         refreshActiveScope(current);
       }, "immediate");
@@ -452,45 +501,28 @@ export function createSubagentActivityRecorder(params: {
         if (!current.toolActive) markActive(current, "streaming", observedAt);
       }, "throttled");
     },
-    toolExecutionStart(toolCallId, toolName) {
+    toolExecutionStart(toolCallId, toolName, args, parentToolCallId) {
       record("tool_execution_start", (current, observedAt) => {
-        current.toolActive = true;
-        current.toolCallId = toolCallId;
-        current.toolName = toolName;
-        current.toolStartedAt = observedAt;
-        markActive(current, "tool", observedAt, true);
+        if (toolCallId) calls.start({ toolCallId, toolName, args, parentToolCallId, now: observedAt });
+        syncToolCalls(current, observedAt);
       }, "immediate");
     },
-    toolCall(toolCallId, toolName) {
-      record("tool_call", (current, observedAt) => {
-        current.toolActive = true;
-        current.toolCallId = toolCallId ?? current.toolCallId;
-        current.toolName = toolName ?? current.toolName;
-        markActive(current, "tool", observedAt);
-      }, "immediate");
+    // These say nothing new about which calls are running. They only show the
+    // child is alive, and may arrive after the call or even the run has ended.
+    toolCall() {
+      record("tool_call", () => {}, "immediate");
     },
-    toolExecutionUpdate(toolCallId, toolName) {
-      record("tool_execution_update", (current, observedAt) => {
-        current.toolActive = true;
-        current.toolCallId = toolCallId ?? current.toolCallId;
-        current.toolName = toolName ?? current.toolName;
-        markActive(current, "tool", observedAt);
-      }, "throttled");
+    toolExecutionUpdate() {
+      record("tool_execution_update", () => {}, "throttled");
     },
-    toolResult(toolCallId, toolName) {
-      record("tool_result", (current) => {
-        current.toolCallId = toolCallId ?? current.toolCallId;
-        current.toolName = toolName ?? current.toolName;
-        refreshActiveScope(current);
-      }, "immediate");
+    toolResult() {
+      record("tool_result", () => {}, "immediate");
     },
-    toolExecutionEnd(toolCallId, toolName) {
+    toolExecutionEnd(toolCallId) {
       record("tool_execution_end", (current, observedAt) => {
-        current.toolActive = false;
-        current.toolCallId = toolCallId ?? current.toolCallId;
-        current.toolName = toolName ?? current.toolName;
+        if (toolCallId) calls.end(toolCallId);
         current.toolEndedAt = observedAt;
-        refreshActiveScope(current);
+        syncToolCalls(current, observedAt);
       }, "immediate");
     },
     askQuestion() {
@@ -504,8 +536,14 @@ export function createSubagentActivityRecorder(params: {
       }, "immediate");
     },
     sessionShutdown(reason) {
-      if (reason === "quit") markDone("session_shutdown");
-      else disable();
+      if (reason === "quit") return markDone("session_shutdown");
+      if (calls.list().length > 0) {
+        record("session_shutdown", (current, observedAt) => {
+          calls.clear();
+          syncToolCalls(current, observedAt);
+        }, "immediate");
+      }
+      disable();
     },
   };
 }

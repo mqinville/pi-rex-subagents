@@ -685,6 +685,7 @@ describe("status.ts", () => {
     assert.deepEqual(disabled, {
       enabled: false,
       lineLimit: 4,
+      longToolSeconds: 180,
     });
   });
 
@@ -695,6 +696,7 @@ describe("status.ts", () => {
     assert.deepEqual(config, {
       enabled: true,
       lineLimit: 4,
+      longToolSeconds: 180,
     });
   });
 
@@ -711,6 +713,7 @@ describe("status.ts", () => {
       assert.deepEqual(config, {
         enabled: true,
         lineLimit: 4,
+        longToolSeconds: 180,
       });
     });
   });
