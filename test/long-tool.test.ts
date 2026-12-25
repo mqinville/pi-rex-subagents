@@ -233,6 +233,52 @@ describe("long tool alert", () => {
   });
 });
 
+describe("/reload while a subagent runs", () => {
+  it("does not touch the stale ctx once detached (this used to crash pi)", async () => {
+    const handlers: Record<string, Function[]> = {};
+    const noop = () => {};
+    const api = {
+      on: (event: string, fn: Function) => (handlers[event] ??= []).push(fn),
+      registerTool: noop, registerCommand: noop, registerShortcut: noop, registerMessageRenderer: noop,
+      getAllTools: () => [], getActiveTools: () => [], sendMessage: noop,
+    } as any;
+    subagentsModule.default(api);
+    let stale = false;
+    let hasUI = true;
+    let staleUses = 0;
+    const ctx = {
+      get hasUI() {
+        if (stale) {
+          staleUses++;
+          throw new Error("stale ctx");
+        }
+        return hasUI;
+      },
+      ui: { setWidget: noop, notify: noop },
+      sessionManager: { getSessionId: () => "s", getSessionDir: () => dir },
+    };
+    const rexBlock = process.env.REX_BLOCK;
+    delete process.env.REX_BLOCK; // session_start then skips its Rex setup
+    const rejections: unknown[] = [];
+    const onRejection = (e: unknown) => rejections.push(e);
+    process.on("unhandledRejection", onRejection);
+    try {
+      for (const fn of handlers.session_start) await fn({ reason: "startup" }, ctx);
+      const { running } = child();
+      testApi.startWatching(api, running);
+      for (const fn of handlers.session_shutdown) await fn({ reason: "reload" }, ctx);
+      stale = true;
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(staleUses, 0);
+      assert.deepEqual(rejections, []);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+      stale = hasUI = false; // the module keeps this ctx for later tests
+      if (rexBlock !== undefined) process.env.REX_BLOCK = rexBlock;
+    }
+  });
+});
+
 describe("in-flight call tracking", () => {
   it("clears calls when the turn, the agent or the session ends", () => {
     const enders: Array<[string, (r: ReturnType<typeof createSubagentActivityRecorder>) => void]> = [

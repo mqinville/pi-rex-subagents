@@ -2709,8 +2709,10 @@ function startWatching(pi: ExtensionAPI, running: RunningSubagent, opts?: { trig
 
   watchSubagent(running, watcherAbort.signal)
     .then((result) => {
+      // Detached by a reload or exit: picked up again later. The captured ctx is
+      // stale by now, and touching it (updateWidget) would crash pi.
+      if (!result) return;
       updateWidget(); // reflect removal from Map immediately
-      if (!result) return; // detached: reload/exit, picked up again later
       deliverResult(pi, running, result, { triggerTurn: opts?.triggerTurn ?? true });
     })
     .catch((err) => {
@@ -3062,6 +3064,7 @@ export const __test__ = {
   formatWidgetRightLabel,
   observeRunningSubagent,
   checkSubagentStatus,
+  startWatching,
   statusConfig,
   toPersisted,
   fromPersisted,
