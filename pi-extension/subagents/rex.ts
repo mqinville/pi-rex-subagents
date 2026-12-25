@@ -392,6 +392,12 @@ export async function pasteAndSubmit(blockId: string, text: string): Promise<voi
   if (r.code !== 0) throw new RexError(`rex send-key failed: ${cleanStderr(r.stderr)}`, r.code, r.stderr);
 }
 
+/** Press one key (e.g. `escape`) in a pane, as a user would. */
+export async function sendKey(blockId: string, key: string): Promise<void> {
+  const r = await rex(["send-key", "-s", blockId, "-b", blockId, key]);
+  if (r.code !== 0) throw new RexError(`rex send-key failed: ${cleanStderr(r.stderr)}`, r.code, r.stderr);
+}
+
 /** Last `lines` lines of a terminal's screen and scrollback. */
 export async function readScreen(blockId: string, lines = 200): Promise<string> {
   const r = await rex(["capture", "-s", blockId, "-b", blockId, "--trim"]);

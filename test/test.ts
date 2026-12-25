@@ -1191,10 +1191,27 @@ describe("subagent discovery", () => {
     const allowlist = testApi.buildSubagentToolAllowlist(worker.tools, { grantSpawning: true });
     assert.ok(allowlist, "expected an allowlist");
     const tools = new Set(allowlist!.split(","));
-    for (const t of ["subagent", "subagent_message", "subagents_list"]) {
+    for (const t of ["subagent", "subagent_message", "subagent_interrupt", "subagents_list"]) {
       assert.ok(tools.has(t), `expected spawning tool ${t} in worker allowlist`);
     }
     assert.ok(tools.has("bash"), "expected worker to keep bash");
+  });
+
+  it("scout and researcher do not get subagent_interrupt; worker does", () => {
+    for (const name of ["scout", "researcher"]) {
+      const defs = testApi.loadAgentDefaults(name);
+      const grantSpawning = !!defs?.subagentAgents?.length;
+      const allowlist = testApi.buildSubagentToolAllowlist(defs.tools, { grantSpawning });
+      const tools = new Set((allowlist ?? "").split(","));
+      assert.equal(tools.has("subagent_interrupt"), false, `${name} must not get subagent_interrupt`);
+    }
+    const worker = testApi.loadAgentDefaults("worker");
+    const allowlist = testApi.buildSubagentToolAllowlist(worker.tools, {
+      grantSpawning: !!worker.subagentAgents?.length,
+    });
+    assert.ok(new Set(allowlist!.split(",")).has("subagent_interrupt"));
+    // The child process loads this extension for it.
+    assert.match(testApi.getToolExtensionPath("subagent_interrupt"), /subagents[\\/]index\.ts$/);
   });
 
   it("scout and researcher are not granted spawning tools", () => {
@@ -2034,12 +2051,17 @@ describe("tool registration", () => {
     assert.equal(props.autoExit, undefined, "autoExit knob should be removed");
   });
 
-  it("no longer registers subagent_interrupt or subagent_resume", () => {
+  // subagent_interrupt is back (issue #3) as a cancel-the-current-turn tool;
+  // the old subagent_resume stays gone (subagent_message resumes by name).
+  it("registers subagent_interrupt (name required, message optional) and no subagent_resume", () => {
     const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
     const names = registeredTools.map((tool) => tool.name);
-    assert.equal(names.includes("subagent_interrupt"), false);
     assert.equal(names.includes("subagent_resume"), false);
+    const tool = registeredTools.find((t) => t.name === "subagent_interrupt");
+    assert.ok(tool, "expected subagent_interrupt to be registered");
+    assert.deepEqual(Object.keys(tool.parameters.properties).sort(), ["message", "name"]);
+    assert.deepEqual(tool.parameters.required, ["name"]);
   });
 });
 
@@ -2230,12 +2252,12 @@ describe("subagent interruption", () => {
     };
   }
 
-  it("registers subagent_message and not the old interrupt/resume tools", () => {
+  it("registers subagent_message and subagent_interrupt, not the old resume tool", () => {
     const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
     const names = registeredTools.map((tool) => tool.name);
     assert.equal(names.includes("subagent_message"), true);
-    assert.equal(names.includes("subagent_interrupt"), false);
+    assert.equal(names.includes("subagent_interrupt"), true);
     assert.equal(names.includes("subagent_resume"), false);
   });
 
@@ -2340,7 +2362,9 @@ describe("subagent interruption", () => {
 
     assert.deepEqual(result, { ok: true });
     assert.equal(sentBlock, "block:pane-1");
-    assert.equal(sentText, "do this\nthen that");
+    // Leading blank line keeps it apart from steers pi restored to the input
+    // box after an abort; pi trims it away when the box was empty.
+    assert.equal(sentText, "\n\ndo this\nthen that");
   });
 
   it("returns an explicit error when steering delivery fails", async () => {
@@ -2390,7 +2414,7 @@ describe("subagent interruption", () => {
       );
 
       assert.equal(sentBlock, "block:pane-1");
-      assert.equal(sentText, "keep going\nand also this");
+      assert.equal(sentText, "\n\nkeep going\nand also this");
       assert.equal(result.content[0].text.includes('Message delivered to running subagent "Worker"'), true);
       assert.deepEqual(result.details, { id: "a1", name: "Worker", status: "steered" });
       const snapshot = classifyStatus(runningMap.get("a1").statusState, 20_000);

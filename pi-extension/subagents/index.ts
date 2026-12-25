@@ -28,6 +28,7 @@ import {
   isRexAvailable,
   pasteAndSubmit,
   placedBlockIds,
+  sendKey,
   pruneOwnedBlocks,
   readScreen,
   rexSetupHint,
@@ -63,6 +64,7 @@ import {
   type QuestionAnswer,
 } from "./ask-user.ts";
 import { FOCUS_SHORTCUT, SubagentWidget } from "./widget.ts";
+import { interruptSubagent, type InterruptDeps } from "./interrupt.ts";
 
 import {
   countSessionEntryLines,
@@ -209,6 +211,7 @@ interface ListedAgentDefinition extends AgentDefinition {
 const SPAWNING_TOOLS = [
   "subagent",
   "subagent_message",
+  "subagent_interrupt",
   "subagents_list",
 ] as const;
 
@@ -1322,6 +1325,14 @@ function resolveRunningByName(name: string):
 type SteerSender = (blockId: string, text: string) => Promise<void> | void;
 
 /**
+ * Put in front of every steer. When pi aborts a run (Escape, or
+ * subagent_interrupt) it moves still-queued steers back into the input box; a
+ * later paste would otherwise be glued onto that text with no space. pi trims
+ * what it submits, so on an empty input box this changes nothing.
+ */
+const STEER_SEPARATOR = "\n\n";
+
+/**
  * Deliver a follow-up message into a running subagent's live pane as one
  * bracketed paste followed by Enter, so a multi-line message arrives as a
  * single message (newlines are kept).
@@ -1332,7 +1343,7 @@ async function steerSubagent(
   send: SteerSender = pasteAndSubmit,
 ): Promise<{ ok: true } | { error: string }> {
   try {
-    await send(running.blockId, message.trim());
+    await send(running.blockId, STEER_SEPARATOR + message.trim());
     return { ok: true };
   } catch (error: any) {
     return {
@@ -1384,6 +1395,88 @@ async function handleSubagentSteer(
         `turn boundary. If it exits, its result still arrives as a steer message.`,
     }],
     details: { id: running.id, name: running.name, status: "steered" },
+  };
+}
+
+/**
+ * subagent_interrupt: resolve the name among this session's running subagents,
+ * then cancel its current turn (see interrupt.ts). `knownNames` lists every
+ * subagent ever spawned by this session (its registry), to tell a finished one
+ * from an unknown name. `deps` overrides the I/O (tests).
+ */
+async function handleSubagentInterrupt(
+  params: { name?: string; message?: string },
+  opts: { knownNames?: () => string[]; deps?: Partial<InterruptDeps> } = {},
+) {
+  const fail = (text: string, extra: Record<string, unknown> = {}) => ({
+    content: [{ type: "text" as const, text }],
+    details: { error: text, ...extra },
+  });
+  const name = params.name?.trim() ?? "";
+  if (!name) return fail("Provide the exact display name of one of your running subagents.");
+
+  const matches = Array.from(runningSubagents.values()).filter((r) => r.name === name);
+  if (matches.length === 0) {
+    const failed = failedSubagents.get(name);
+    if (failed) {
+      return fail(
+        `Subagent "${name}" has already stopped (${failed.reason}); there is nothing to interrupt. ` +
+          `subagent_message({ name: "${name}", message }) resumes it.`,
+        { status: "finished", name },
+      );
+    }
+    if ((opts.knownNames?.() ?? []).includes(name)) {
+      return fail(
+        `Subagent "${name}" has finished; there is nothing to interrupt. ` +
+          `subagent_message({ name: "${name}", message }) resumes it.`,
+        { status: "finished", name },
+      );
+    }
+    const running = [...new Set(Array.from(runningSubagents.values()).map((r) => r.name))];
+    return fail(
+      `No running subagent named "${name}" in this session. ` +
+        (running.length ? `Currently running: ${running.join(", ")}.` : "No subagents are currently running."),
+      { status: "unknown", name },
+    );
+  }
+  const resolved = resolveRunningByName(name);
+  if ("error" in resolved) return fail(resolved.error);
+  const running = resolved.running;
+
+  const agentDefs = running.agent ? loadAgentDefaults(running.agent) : null;
+  const deps: InterruptDeps = {
+    readActivity: () =>
+      running.activityFile
+        ? readSubagentActivityFile(running.activityFile, running.id)
+        : { ok: false, reason: "missing" },
+    isAsking: () => subagentIsAsking(running),
+    sendEscape: () => sendKey(running.blockId, "escape"),
+    deliver: (message) => steerSubagent(running, message),
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    now: () => Date.now(),
+    ...opts.deps,
+  };
+  const outcome = await interruptSubagent(
+    { name: running.name, cli: running.cli, canSpawn: !!agentDefs?.subagentAgents?.length },
+    params.message,
+    deps,
+  );
+
+  // Show the state the child really reports now (no local override).
+  observeRunningSubagent(running);
+  updateWidget();
+
+  const failed = ["not-confirmed", "unsupported", "unknown-state", "error"].includes(outcome.status);
+  return {
+    content: [{ type: "text" as const, text: outcome.text }],
+    details: {
+      id: running.id,
+      name: running.name,
+      status: outcome.status,
+      escapeSent: outcome.escapeSent,
+      messageDelivered: outcome.messageDelivered,
+      ...(failed ? { error: outcome.text } : {}),
+    },
   };
 }
 
@@ -2915,6 +3008,7 @@ export const __test__ = {
   reservedNames,
   steerSubagent,
   handleSubagentSteer,
+  handleSubagentInterrupt,
   resolveResultPresentation,
   resolveResumeLaunchBehavior,
   interpretExitSidecar,
@@ -3326,6 +3420,68 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     });
 
 
+
+  // ── subagent_interrupt tool ──
+  pi.registerTool({
+      name: "subagent_interrupt",
+      label: "Interrupt Subagent",
+      description:
+        "Cancel the current turn of one of your running subagents by name, including a stuck tool call (for example a hung `bash` command), " +
+        "while keeping its session and pane. This is what a user pressing Escape in its pane does. " +
+        "Use it only when a subagent is stuck or working on the wrong thing; a plain subagent_message waits until its current tool call ends. " +
+        "Optional `message`: new instructions, delivered only after the stop is confirmed. Without it the subagent stays parked and subagent_message continues it later. " +
+        "The result says whether the stop was confirmed; if it was not, nothing else was sent. " +
+        "Subagents it spawned itself are not stopped. Not for finished subagents (use subagent_message) or ones waiting on ask_question (answer them).",
+      promptSnippet:
+        "Cancel a running subagent's current turn (e.g. a hung tool call) by name, keeping its session; optional `message` is sent after the stop is confirmed. " +
+        "Only for a stuck or misdirected subagent.",
+      parameters: Type.Object({
+        name: Type.String({ description: "Exact display name of one of your running subagents." }),
+        message: Type.Optional(
+          Type.String({
+            description:
+              "New instructions, delivered after the cancel has taken effect. Leave out to just stop it and keep it parked.",
+          }),
+        ),
+      }),
+
+      renderCall(args, theme) {
+        const target = args.name ?? "(unknown)";
+        return new Text(
+          "⏹ " + theme.fg("toolTitle", theme.bold(target)) + theme.fg("dim", " — interrupt"),
+          0,
+          0,
+        );
+      },
+
+      renderResult(result, _opts, theme) {
+        const details = result.details as any;
+        const who = theme.fg("toolTitle", theme.bold(details?.name ?? "subagent"));
+        if (details?.status === "interrupted") {
+          const tail = details.messageDelivered ? " — interrupted, new instructions sent" : " — interrupted, parked";
+          return new Text(theme.fg("success", "✓") + " " + who + theme.fg("dim", tail), 0, 0);
+        }
+        if (details?.status === "idle") {
+          const tail = details.messageDelivered ? " — was idle, message delivered" : " — was idle, nothing to interrupt";
+          return new Text(theme.fg("dim", "○") + " " + who + theme.fg("dim", tail), 0, 0);
+        }
+        const first = result.content[0] as { text?: unknown } | undefined;
+        const text = typeof first?.text === "string" ? first.text : "";
+        return new Text(theme.fg(details?.error ? "warning" : "dim", text), 0, 0);
+      },
+
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        if (!isRexAvailable()) return rexUnavailableResult();
+        return handleSubagentInterrupt(params, {
+          knownNames: () =>
+            Object.keys(
+              readNameRegistry(
+                getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId()),
+              ),
+            ),
+        });
+      },
+    });
 
   // ── subagent_message tool ──
   pi.registerTool({
