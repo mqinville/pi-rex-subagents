@@ -54,6 +54,7 @@ The mouse works in pi's fullscreen mode. In regular mode the terminal keeps mous
 | --- | --- |
 | `subagent` | Spawn a sub-agent in its own Rex pane (async) |
 | `subagent_message` | Message a sub-agent by name. Steers it if it is running, resumes its session if it has finished |
+| `subagent_interrupt` | Cancel a running sub-agent's current turn by name, including a stuck tool call, keeping its session and pane. Optional new instructions are sent once the stop is confirmed |
 | `subagents_list` | List available agent definitions |
 | `ask_user_question` | *(main session only)* Ask the user 1–4 multiple-choice questions in a picker. With `subagent`, the answer goes straight to that sub-agent |
 | `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question, optionally with suggested answers, and wait for the reply |
@@ -85,6 +86,22 @@ subagent_message({ name: "scout", message: "Also check the auth middleware" });
 - **Finished.** The session is resumed with the message as the follow-up task, like a fresh spawn: fire-and-forget, always autonomous, with the result steered back later. A failed sub-agent's old pane is replaced.
 
 Every spawn records name → session file in `artifacts/<sessionId>/subagent-registry.json`, so names stay addressable across pi restarts. **Resume replays the original sandbox** from `<session>.loadout.json`: tool allowlist, backing extensions, `childExtensions`, model, thinking level, system prompt, spawn whitelist and cwd.
+
+### Interrupting
+
+`subagent_interrupt` frees a sub-agent that is stuck inside a tool call, such as a hung `bash` command. A plain `subagent_message` can't: pi picks it up only after the current tool call ends.
+
+```typescript
+subagent_interrupt({ name: "researcher" });
+subagent_interrupt({ name: "researcher", message: "Skip /tmp; search only the repo" });
+```
+
+- **How.** It presses Escape once in the sub-agent's pane, as you would. pi aborts the turn and the running tool call (its process is killed). The session and pane stay. An auto-exit sub-agent does not exit and nothing is reported to the parent: it parks as `waiting`.
+- **Confirmed, never assumed.** It reports success only after the sub-agent's activity file shows the turn stopped. If that doesn't happen within 8 seconds it reports failure, sends nothing else, and doesn't press Escape again.
+- **`message`** is delivered only after the stop is confirmed, through the same paste as `subagent_message`. Without it the sub-agent stays parked until a `subagent_message`.
+- **Queued messages aren't lost.** On abort, pi moves any `subagent_message` texts the sub-agent hadn't picked up yet back into its input box. Every steer starts with a blank line, so the next message is sent together with them, after them, as separate paragraphs.
+- **Nothing to interrupt.** An idle sub-agent gets no Escape; a given `message` is still delivered as a normal steer, and the result says so. A sub-agent waiting on `ask_question` is refused (answer it instead), and so is a finished one (`subagent_message` resumes it).
+- **Limits.** Only your own running sub-agents, by name. Sub-agents it spawned itself keep running. Claude Code sub-agents (`cli: claude`) are refused, since the stop can't be confirmed for them. It is never called automatically.
 
 ### ask_question
 
