@@ -55,6 +55,7 @@ The mouse works in pi's fullscreen mode. In regular mode the terminal keeps mous
 | `subagent` | Spawn a sub-agent in its own Rex pane (async) |
 | `subagent_message` | Message a sub-agent by name. Steers it if it is running, resumes its session if it has finished |
 | `subagent_interrupt` | Cancel a running sub-agent's current turn by name, including a stuck tool call, keeping its session and pane. Optional new instructions are sent once the stop is confirmed |
+| `subagent_status` | Read-only report on the sub-agents this session spawned, running or finished: an overview, or one by name with its recent steps |
 | `subagents_list` | List available agent definitions |
 | `ask_user_question` | *(main session only)* Ask the user 1–4 multiple-choice questions in a picker. With `subagent`, the answer goes straight to that sub-agent |
 | `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question, optionally with suggested answers, and wait for the reply |
@@ -102,6 +103,31 @@ subagent_interrupt({ name: "researcher", message: "Skip /tmp; search only the re
 - **Queued messages aren't lost.** On abort, pi moves any `subagent_message` texts the sub-agent hadn't picked up yet back into its input box. Every steer starts with a blank line, so the next message is sent together with them, after them, as separate paragraphs.
 - **Nothing to interrupt.** An idle sub-agent gets no Escape; a given `message` is still delivered as a normal steer, and the result says so. A sub-agent waiting on `ask_question` is refused (answer it instead), and so is a finished one (`subagent_message` resumes it).
 - **Limits.** Only your own running sub-agents, by name. Sub-agents it spawned itself keep running. Claude Code sub-agents (`cli: claude`) are refused, since the stop can't be confirmed for them. It is never called automatically.
+
+### Checking on a sub-agent
+
+`subagent_status` lets the parent see what its sub-agents are doing without digging through session files. It is read-only: it never steers, resumes or focuses anything.
+
+```typescript
+subagent_status({});                                   // one line per sub-agent
+subagent_status({ name: "scout" });                    // details and the last 10 steps
+subagent_status({ name: "scout", steps: 30, includeResults: true });
+```
+
+| Parameter | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | string, optional | | Leave out for the overview; set it for details on one sub-agent |
+| `steps` | integer, optional | 10 (max 50) | How many recent steps to show |
+| `includeResults` | boolean, optional | `false` | Add longer tool results, still capped |
+| `includeReasoning` | boolean, optional | `false` | Add the thinking text stored in the session, if any |
+
+- **Overview.** Running sub-agents first, then failed ones whose pane is still open, then finished ones. Each line has the name, agent, state (including *waiting on a question*), elapsed time, the current tool and how long it has run, the time since the last activity, and the cost.
+- **Details.** The same line, plus the task, session file, model, tool count, token use, the calls running now, and recent steps: time, tool, argument preview, and ok/failed/running, with short excerpts of assistant text. Calls are paired with their results by id, so parallel calls aren't mixed up.
+- **Own sub-agents only.** Names are looked up in this session's running sub-agents and its own registry. It takes no paths or session ids. A worker sees its scouts; the main session sees its workers, not their children. An unknown name returns the list of known ones.
+- **Outcomes.** The registry records how each run ended (completed, failed, cancelled, lost) and when, so finished sub-agents report correctly after `/reload` or a restart. Entries from older versions show *finished (outcome unknown)*. A resumed sub-agent shows as running, and its tokens, cost and steps cover the whole session.
+- **Bounded, and treated as data.** Each field is capped, and so is the total: about 8 KB, or 24 KB with an include option. The report says what it left out. Sub-agent text is quoted as data, with terminal control sequences removed.
+- **Not for polling.** Results still arrive on their own. Use it when the user asks how a sub-agent is doing, after a `subagent_status` alert, or when a result looks wrong. *Time since last activity* is only that: a long silence during a long tool call is normal.
+- **Limits.** `cli: claude` sub-agents have no activity file or pi session log, so only their state and task are shown. The session log is read while it is being written; a half-written last line is skipped and reported.
 
 ### Long-running tool calls
 
