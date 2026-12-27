@@ -67,8 +67,8 @@ export function previewToolArgs(args: unknown): string | undefined {
   }
 }
 
-/** Some providers' ids are longer than the activity file allows. */
-function boundedId(id: string): string {
+/** Some providers' ids are longer than the activity file allows: this is the id the activity file stores. */
+export function boundedId(id: string): string {
   return id.length <= MAX_TOOL_FIELD_LENGTH && !/[\r\n]/.test(id)
     ? id
     : `sha256:${createHash("sha256").update(id).digest("hex")}`;

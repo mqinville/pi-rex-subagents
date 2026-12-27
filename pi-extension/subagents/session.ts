@@ -159,12 +159,36 @@ export function readSubagentLoadout(sessionFile: string): SubagentLoadout | null
 // lives in the spawner's own artifact dir, which is directly addressable from
 // the spawner's session id (no sessions-tree scan, so resume stays fast).
 
+/** How a subagent run ended, as recorded by its parent. */
+export type SubagentOutcome = "completed" | "failed" | "cancelled" | "lost";
+
 export interface NameRegistryEntry {
   /** Absolute path to the subagent's session .jsonl file. */
   sessionFile: string;
   /** Canonical session header id (kept for display/lineage). */
   sessionId: string | null;
+  // The fields below are absent in entries written before subagent_status existed.
+  /** Agent definition it was spawned from. */
+  agent?: string | null;
+  /** "claude" for Claude Code subagents. */
+  cli?: string | null;
+  /** The task it was spawned with, cut to MAX_REGISTRY_TASK_LENGTH. */
+  task?: string;
+  /** Id of the current (or last) run. An outcome is recorded only by that run. */
+  runId?: string;
+  /** When the current (or last) run started, ms. */
+  startedAt?: number;
+  /** How many times subagent_message resumed it. */
+  resumes?: number;
+  /** Set when the last run ended; cleared when it is resumed. */
+  outcome?: SubagentOutcome;
+  /** Short reason for a failed, cancelled or lost run. */
+  outcomeDetail?: string;
+  finishedAt?: number;
 }
+
+export const MAX_REGISTRY_TASK_LENGTH = 4_000;
+const MAX_OUTCOME_DETAIL_LENGTH = 300;
 
 export type NameRegistry = Record<string, NameRegistryEntry>;
 
@@ -210,6 +234,64 @@ export function registerName(
   }
 }
 
+/** Change one entry in place. `update` returns null to leave the registry untouched. */
+function updateNameEntry(
+  artifactDir: string,
+  name: string,
+  update: (entry: NameRegistryEntry) => NameRegistryEntry | null,
+): boolean {
+  try {
+    const registry = readNameRegistry(artifactDir);
+    const current = registry[name];
+    if (!current || typeof current.sessionFile !== "string") return false;
+    const next = update({ ...current });
+    if (!next) return false;
+    registry[name] = next;
+    const p = nameRegistryPath(artifactDir);
+    const tmp = `${p}.tmp-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
+    writeFileSync(tmp, JSON.stringify(registry, null, 2), "utf8");
+    renameSync(tmp, p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A resumed run takes over the entry: the previous outcome no longer applies. */
+export function markNameResumed(
+  artifactDir: string,
+  name: string,
+  run: { runId: string; startedAt: number; sessionFile: string },
+): boolean {
+  return updateNameEntry(artifactDir, name, (entry) => {
+    if (entry.sessionFile !== run.sessionFile) return null;
+    const { outcome: _o, outcomeDetail: _d, finishedAt: _f, ...rest } = entry;
+    return { ...rest, runId: run.runId, startedAt: run.startedAt, resumes: (entry.resumes ?? 0) + 1 };
+  });
+}
+
+/**
+ * Record how a run ended. Only the run that owns the entry can: a newer spawn
+ * or resume under the same name is never overwritten by an older run.
+ * Entries from before run ids were stored match on the session file.
+ */
+export function recordNameOutcome(
+  artifactDir: string,
+  name: string,
+  run: { runId: string; sessionFile: string },
+  outcome: SubagentOutcome,
+  detail: string | undefined,
+  finishedAt: number,
+): boolean {
+  return updateNameEntry(artifactDir, name, (entry) => {
+    const owns = entry.runId != null ? entry.runId === run.runId : entry.sessionFile === run.sessionFile;
+    if (!owns) return null;
+    const { outcomeDetail: _d, ...rest } = entry;
+    const shortDetail = detail?.replace(/\s+/g, " ").trim().slice(0, MAX_OUTCOME_DETAIL_LENGTH);
+    return { ...rest, outcome, finishedAt, ...(shortDetail ? { outcomeDetail: shortDetail } : {}) };
+  });
+}
+
 /** Resolve a name to its registry entry within a spawner session, or null. */
 export function resolveNameInRegistry(
   artifactDir: string,
@@ -217,6 +299,44 @@ export function resolveNameInRegistry(
 ): NameRegistryEntry | null {
   const entry = readNameRegistry(artifactDir)[name];
   return entry && typeof entry.sessionFile === "string" ? entry : null;
+}
+
+export interface TolerantSessionRead {
+  entries: SessionEntry[];
+  /** The file does not exist (or can't be read). */
+  missing: boolean;
+  /** The last line is not valid JSON: most likely still being written. */
+  partialLastLine: boolean;
+  /** Other lines that are not valid JSON. */
+  badLines: number;
+}
+
+/**
+ * Read a session file that may still be written to. Lines that don't parse
+ * are skipped and counted instead of failing the whole read.
+ */
+export function readSessionEntriesTolerant(sessionFile: string): TolerantSessionRead {
+  let raw: string;
+  try {
+    raw = readFileSync(sessionFile, "utf8");
+  } catch {
+    return { entries: [], missing: true, partialLastLine: false, badLines: 0 };
+  }
+  const lines = raw.split("\n").filter((line) => line.trim());
+  const entries: SessionEntry[] = [];
+  let partialLastLine = false;
+  let badLines = 0;
+  lines.forEach((line, i) => {
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) entries.push(parsed as SessionEntry);
+      else badLines++;
+    } catch {
+      if (i === lines.length - 1 && !raw.endsWith("\n")) partialLastLine = true;
+      else badLines++;
+    }
+  });
+  return { entries, missing: false, partialLastLine, badLines };
 }
 
 function readEntries(sessionFile: string): SessionEntry[] {
@@ -584,7 +704,11 @@ export function summarizeSessionStats(sessionFile: string): SessionStats | null 
   } catch {
     return null;
   }
+  return summarizeSessionEntries(entries);
+}
 
+/** The stats of `summarizeSessionStats`, from entries already read. */
+export function summarizeSessionEntries(entries: readonly SessionEntry[]): SessionStats {
   const stats: SessionStats = {
     model: null,
     toolCount: 0,
@@ -604,13 +728,13 @@ export function summarizeSessionStats(sessionFile: string): SessionStats | null 
     }
     if (entry.type !== "message") continue;
     const msg = (entry as MessageEntry).message;
-    if (msg.role !== "assistant") continue;
+    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
 
     const model = (msg as { model?: unknown }).model;
     if (typeof model === "string" && model) stats.model = model;
 
     for (const block of msg.content) {
-      if (block.type === "toolCall") stats.toolCount++;
+      if (block?.type === "toolCall") stats.toolCount++;
     }
 
     const usage = (msg as { usage?: Record<string, unknown> }).usage;

@@ -140,6 +140,8 @@ export interface PersistedSubagent {
   resumedSessionId?: string;
   /** Long tool calls the parent was already alerted about (`toolCallKey`). */
   reportedToolCalls?: string[];
+  /** Artifact dir of the session that spawned it (its name registry). Absent in older files. */
+  registryDir?: string;
 }
 
 export interface PersistedFailed {
