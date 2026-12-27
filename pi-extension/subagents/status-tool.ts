@@ -247,7 +247,8 @@ export function buildSteps(
     const time = entryTime(entry, msg);
 
     if (msg.role === "user") {
-      const text = contentText(msg.content);
+      // A task handed over as @file arrives wrapped in <file name="…">: show the task itself.
+      const text = contentText(msg.content).replace(/^\s*<file name="[^"]*">\s*/, "").replace(/\s*<\/file>\s*$/, "");
       if (text.trim()) steps.push({ kind: "input", time, label: "user", text });
       continue;
     }

@@ -341,6 +341,14 @@ describe("subagent_status: session log", () => {
     assert.match(out, /cost \$0\.0100/);
   });
 
+  it("shows a task handed over as @file without pi's <file> wrapper", () => {
+    const file = writeSession("w", [header(), user('<file name="/a/context/w.md">\nComplete your task.\n\nDo X.\n</file>')]);
+    register("w", file);
+    const out = status({ name: "w" }).text;
+    assert.match(out, /user: «Complete your task\. Do X\.»/);
+    assert.doesNotMatch(out, /<file/);
+  });
+
   it("counts unreadable lines in the middle", () => {
     const file = join(root, "bad.jsonl");
     writeFileSync(file, [JSON.stringify(header()), "not json", JSON.stringify(assistant([text("hi")]))].join("\n") + "\n");
