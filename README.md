@@ -219,10 +219,12 @@ Several pending questions are shown one after another (`executionMode: "sequenti
 | Agent | Model | Thinking | Tools | Role |
 | ----- | ----- | -------- | ----- | ---- |
 | **scout** | `anthropic/claude-haiku-5-5` | low | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
-| **researcher** | `anthropic/claude-haiku-5-5` | low | `web_search`, `fetch_content`, `safe_bash` | Web research, synthesized into a sourced brief |
-| **worker** | `anthropic/claude-sonnet-5-5` | medium | `read`, `write`, `edit`, `bash`, `web_search`, `fetch_content` + spawning | General implementer; may spawn `scout` and `researcher` |
+| **researcher** | `anthropic/claude-haiku-5-5` | medium | `web_search`, `fetch_content`, `safe_bash` | Web research, synthesized into a sourced brief |
+| **worker** | `anthropic/claude-sonnet-5-6` | medium | `read`, `write`, `edit`, `bash`, `web_search`, `fetch_content` + spawning | Clear, well-scoped implementation; may spawn `scout` and `researcher` |
+| **worker-heavy** | `anthropic/claude-opus-5-6` | medium | `read`, `write`, `edit`, `bash`, `web_search`, `fetch_content` + spawning | Hard or ambiguous implementation; may spawn `scout` and `researcher` |
+| **reviewer** | `openai/gpt-6.3-astra` | high | `read`, `grep`, `find`, `ls`, `safe_bash` | Independent code review; reports problems, told not to edit |
 
-All three are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`). The web tools come from [pi-web-access](https://www.npmjs.com/package/pi-web-access) (`pi install npm:pi-web-access`).
+All five are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`). The web tools come from [pi-web-access](https://www.npmjs.com/package/pi-web-access) (`pi install npm:pi-web-access`).
 
 ## Custom agents
 

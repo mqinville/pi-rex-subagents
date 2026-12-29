@@ -1,9 +1,9 @@
 ---
 name: worker
-description: General-purpose worker — reads, writes, and edits code
+description: General-purpose worker for clear, well-scoped work — reads, writes, and edits code. Use worker-heavy for ambiguous or high-stakes tasks
 tools: read, write, edit, bash, web_search, fetch_content
 subagent_agents: scout, researcher
-model: anthropic/claude-sonnet-5-5
+model: anthropic/claude-sonnet-5-6
 thinking: medium
 system-prompt: append
 auto-exit: true
