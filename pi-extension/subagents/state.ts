@@ -121,6 +121,7 @@ export async function withFileLock<T>(lockDir: string, name: string, fn: () => P
 
 export interface PersistedSubagent {
   id: string;
+  director?: import("./director/delivery.ts").Assignment;
   name: string;
   task: string;
   agent?: string;

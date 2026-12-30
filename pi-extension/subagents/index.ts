@@ -48,6 +48,8 @@ import {
   type PersistedFailed,
   type PersistedSubagent,
 } from "./state.ts";
+import { registerDirector } from "./director/index.ts";
+import type { Assignment, Receipt } from "./director/delivery.ts";
 import { loadExtensionConfig } from "./config.ts";
 import {
   answerSummary,
@@ -836,6 +838,7 @@ interface SubagentResult {
  */
 interface RunningSubagent {
   id: string;
+  director?: Assignment;
   name: string;
   task: string;
   agent?: string;
@@ -1197,7 +1200,7 @@ function buildSubagentToolAllowlist(
 function applySandboxToParts(
   parts: string[],
   loadout: SubagentLoadout,
-  opts: { artifactDir: string; name: string },
+  opts: { artifactDir: string; name: string; runId?: string },
 ): void {
   // Validate first so a refused spawn leaves no files behind.
   const resolved = loadout.toolAllowlist ? resolveToolExtensions(loadout.toolAllowlist) : null;
@@ -1219,7 +1222,7 @@ function applySandboxToParts(
       .replace(/\s+/g, "-")
       .replace(/-+/g, "-")
       .replace(/^-|-$/g, "");
-    const spPath = join(opts.artifactDir, `context/${spSafeName || "subagent"}-sysprompt-${spTimestamp}.md`);
+    const spPath = join(opts.artifactDir, `context/${spSafeName || "subagent"}-sysprompt-${opts.runId ?? spTimestamp}.md`);
     mkdirSync(dirname(spPath), { recursive: true });
     writeFileSync(spPath, loadout.identity, "utf8");
     parts.push(flag, spPath);
@@ -1652,6 +1655,7 @@ function checkSubagentStatus(pi: ExtensionAPI, now = Date.now()): void {
     // wake the parent session on stalled/recovered transitions — the user is
     // working in the subagent's pane, and a steer message here would burn an
     // orchestrator turn on a no-op "still waiting" ping. Widget still updates.
+    if (running.director && !directors.get(pi)?.active()) continue;
     if (transition && !running.interactive) {
       transitionLines.push(formatTransitionLine(running.name, snapshot, transition));
     }
@@ -1771,10 +1775,11 @@ function groupEnv(sessionId: string): Record<string, string> {
 async function launchSubagent(
   params: Static<typeof SubagentParams>,
   ctx: LaunchCtx,
+  director?: Assignment,
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
   const subagentName = params.name || params.agent || "subagent";
-  const id = Math.random().toString(16).slice(2, 10);
+  const id = director?.runId ?? Math.random().toString(16).slice(2, 10);
 
   const agentDefs = params.agent ? loadAgentDefaults(params.agent) : null;
   const effectiveModel = params.model ?? agentDefs?.model;
@@ -1864,7 +1869,7 @@ async function launchSubagent(
     const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd ?? ctx.cwd });
 
     const running: RunningSubagent = {
-      id,
+      id, director,
       name: subagentName,
       task: params.task,
       agent: params.agent,
@@ -1886,6 +1891,7 @@ async function launchSubagent(
     };
 
     runningSubagents.set(id, running);
+    if (director) persistSessionState();
     return running;
   }
 
@@ -1929,7 +1935,7 @@ async function launchSubagent(
   // Apply model, identity, and the default-deny tool/extension restriction via
   // the shared helper (same code path resume uses — they can't drift). Throws
   // before anything is written when a listed tool has no backing extension.
-  applySandboxToParts(parts, loadout, { artifactDir, name: subagentName });
+  applySandboxToParts(parts, loadout, { artifactDir, name: subagentName, runId: id });
 
   if (launchBehavior.seededSessionMode) {
     seedSubagentSessionFile({
@@ -1964,8 +1970,7 @@ async function launchSubagent(
   if (launchBehavior.taskDelivery === "direct") {
     taskArg = fullTask;
   } else {
-    const artifactTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const artifactName = `context/${safeFileName(subagentName, "subagent")}-${artifactTimestamp}.md`;
+    const artifactName = `context/${safeFileName(subagentName, "subagent")}-${id}.md`;
     const artifactPath = join(artifactDir, artifactName);
     mkdirSync(dirname(artifactPath), { recursive: true });
     writeFileSync(artifactPath, fullTask, "utf8");
@@ -1997,7 +2002,7 @@ async function launchSubagent(
   const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd ?? ctx.cwd });
 
   const running: RunningSubagent = {
-    id,
+    id, director,
     name: subagentName,
     task: params.task,
     agent: params.agent,
@@ -2084,7 +2089,7 @@ function deliverPendingQuestion(running: RunningSubagent): void {
         ...(sessionId ? { sessionId } : {}),
       },
     },
-    { triggerTurn: true, deliverAs: "steer" },
+    { triggerTurn: !running.director || !!directors.get(latestPi)?.active(), deliverAs: "steer" },
   );
 }
 
@@ -2600,7 +2605,7 @@ function outcomeDetail(result: SubagentResult): string | undefined {
  */
 async function finishSubagent(running: RunningSubagent, outcome: WatchOutcome): Promise<SubagentResult> {
   const result = await assembleResult(running, outcome);
-  recordOutcome(running, result.status ?? "failed", outcomeDetail(result));
+  if (!running.director) retire(running, result);
   return result;
 }
 
@@ -2609,8 +2614,6 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
   const elapsed = Math.floor((Date.now() - startTime) / 1000);
   // Normally set by session_start / the spawn; fall back so a pane is never left behind.
   const gctx = groupContext ?? (process.env.REX_BLOCK ? getGroupContext(groupSessionId ?? "unknown-session") : null);
-  runningSubagents.delete(running.id);
-
   const closePane = async () => {
     if (!gctx) return;
     try {
@@ -2621,7 +2624,6 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
   if (outcome.kind === "cancelled" || outcome.kind === "closed" || outcome.kind === "lost") {
     if (outcome.kind === "cancelled") await closePane();
     else if (gctx) forgetSubagentBlock(gctx, running.blockId);
-    persistSessionState();
     const partial = running.cli === "claude" ? null : piSummary(sessionFile, running.entryCountBefore, "");
     const status = outcome.kind === "lost" ? "lost" : "cancelled";
     return {
@@ -2662,7 +2664,6 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
     const failed = exitCode !== 0;
     if (failed) markFailed(running, `exit code ${exitCode}`);
     else await closePane();
-    persistSessionState();
     return {
       name, task, summary, exitCode, elapsed,
       status: failed ? "failed" : "completed",
@@ -2688,7 +2689,6 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
   const failed = exitCode !== 0 || !!errorMessage;
   if (failed) markFailed(running, errorMessage ? "provider/agent error" : `exit code ${exitCode}`);
   else await closePane();
-  persistSessionState();
 
   return {
     name,
@@ -2730,10 +2730,9 @@ async function watchSubagent(running: RunningSubagent, signal: AbortSignal): Pro
     if (outcome.kind === "detached") return null;
     return await finishSubagent(running, outcome);
   } catch (err: any) {
-    runningSubagents.delete(running.id);
-    persistSessionState();
-    recordOutcome(running, "failed", `watcher error: ${err?.message ?? String(err)}`);
-    return {
+    if (combined.aborted) return null;
+    markFailed(running, `watcher error: ${err?.message ?? String(err)}`);
+    const failure: SubagentResult = {
       name: running.name,
       task: running.task,
       summary: `Subagent error: ${err?.message ?? String(err)}`,
@@ -2742,6 +2741,8 @@ async function watchSubagent(running: RunningSubagent, signal: AbortSignal): Pro
       error: err?.message ?? String(err),
       status: "failed",
     };
+    if (!running.director) retire(running, failure);
+    return failure;
   } finally {
     clearInterval(tick);
   }
@@ -2754,6 +2755,7 @@ let persistArtifactDir: string | null = null;
 function toPersisted(r: RunningSubagent): PersistedSubagent {
   return {
     id: r.id,
+    director: r.director,
     name: r.name,
     task: r.task,
     agent: r.agent,
@@ -2778,6 +2780,7 @@ function toPersisted(r: RunningSubagent): PersistedSubagent {
 function fromPersisted(p: PersistedSubagent): RunningSubagent {
   return {
     id: p.id,
+    director: p.director,
     name: p.name,
     task: p.task,
     agent: p.agent,
@@ -2814,6 +2817,29 @@ function persistSessionState(): void {
 }
 
 // ── Result delivery ──
+
+const directors = new WeakMap<ExtensionAPI, ReturnType<typeof registerDirector>>();
+
+/** Commit the result before retiring the running record, even when Pi is busy. */
+function complete(pi: ExtensionAPI, running: RunningSubagent, result: SubagentResult, triggerTurn: boolean) {
+  if (running.director && runningSubagents.get(running.id) !== running) return;
+  const director = directors.get(pi);
+  let receipt: Receipt | undefined;
+  if (running.director && director) {
+    receipt = { ...result, ...running.director, agent: running.agent, status: result.status ?? "failed" };
+    director.settle(receipt);
+    retire(running, result);
+  }
+  updateWidget();
+  if (receipt) director!.notify(receipt, triggerTurn);
+  else deliverResult(pi, running, result, { triggerTurn });
+}
+
+function retire(running: RunningSubagent, result: SubagentResult) {
+  recordOutcome(running, result.status ?? "failed", outcomeDetail(result));
+  runningSubagents.delete(running.id);
+  persistSessionState();
+}
 
 function deliverResult(
   pi: ExtensionAPI,
@@ -2858,8 +2884,7 @@ function startWatching(pi: ExtensionAPI, running: RunningSubagent, opts?: { trig
       // Detached by a reload or exit: picked up again later. The captured ctx is
       // stale by now, and touching it (updateWidget) would crash pi.
       if (!result) return;
-      updateWidget(); // reflect removal from Map immediately
-      deliverResult(pi, running, result, { triggerTurn: opts?.triggerTurn ?? true });
+      complete(pi, running, result, opts?.triggerTurn ?? true);
     })
     .catch((err) => {
       updateWidget();
@@ -2870,7 +2895,7 @@ function startWatching(pi: ExtensionAPI, running: RunningSubagent, opts?: { trig
           display: true,
           details: { name: running.name, task: running.task, error: err?.message },
         },
-        { triggerTurn: opts?.triggerTurn ?? true, deliverAs: "steer" },
+        { triggerTurn: (opts?.triggerTurn ?? true) && (!running.director || !!directors.get(pi)?.active()), deliverAs: "steer" },
       );
     });
 }
@@ -2952,43 +2977,60 @@ async function checkViewForClosedPanes(): Promise<void> {
 
 /**
  * Pick up the main session's subagents again: keep watching those still in
- * Rex, deliver results that arrived while pi was away (exactly once: the
- * entry leaves the state file before delivery), and report vanished ones as
+ * Rex, reconcile journaled director results, and report vanished ones as
  * lost. After /reload a result may trigger a turn; after a restart it is
  * shown without starting one.
  */
 async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void> {
   if (!persistArtifactDir) return;
   const state = readSessionState(persistArtifactDir);
-  if (!state) return;
+  if (!state) {
+    directors.get(pi)?.recover(latestCtx!, [], reason === "reload");
+    return;
+  }
   const gctx = groupContext;
   if (gctx) gctx.group = { ...state.group };
   failedSubagents.clear();
   for (const f of state.failed) failedSubagents.set(f.name, f);
 
   const triggerAway = reason === "reload";
-  const deliveries: Array<() => void> = [];
-
+  // Reserve every run before the first await. A concurrent completion may
+  // persist the whole map while another block is still being inspected.
+  const restored: RunningSubagent[] = [];
   for (const p of state.running) {
     if (runningSubagents.has(p.id)) continue;
     const running = fromPersisted(p);
-    const exists = await blockExists(p.blockId).catch(() => null);
-    const exitCode = readExitCodeFile(p.exitCodeFile);
-    const alive = launchProcessAlive(p.pidFile);
+    runningSubagents.set(p.id, running);
+    restored.push(running);
+  }
+  let delivered: Set<string> | undefined;
+  try {
+    delivered = directors.get(pi)?.recover(latestCtx!, [...runningSubagents.keys()], triggerAway);
+  } catch (error) {
+    latestCtx?.ui.notify(`Director recovery failed: ${error}`, "error");
+  }
+  for (const running of restored) {
+    if (running.director && delivered?.has(running.id)) {
+      runningSubagents.delete(running.id);
+      continue;
+    }
+    const exists = await blockExists(running.blockId).catch(() => null);
+    if (runningSubagents.get(running.id) !== running) return;
+    const exitCode = readExitCodeFile(running.exitCodeFile);
+    const alive = launchProcessAlive(running.pidFile);
     const decision = classifyReattach({ blockExists: exists, exitCode, processAlive: alive });
 
     if (decision === "watch") {
-      runningSubagents.set(running.id, running);
       // Finished while away → follow the away rule; still running → normal delivery.
       startWatching(pi, running, { triggerTurn: exitCode !== null ? triggerAway : true });
       continue;
     }
-    runningSubagents.set(running.id, running); // finishSubagent removes it
     const result = await finishSubagent(
       running,
       decision === "finished" ? { kind: "exited", exitCode: exitCode! } : { kind: "lost" },
     );
-    deliveries.push(() => deliverResult(pi, running, result, { triggerTurn: triggerAway }));
+    try { complete(pi, running, result, triggerAway); }
+    catch (error) { latestCtx?.ui.notify(`Result for ${running.name} needs recovery: ${error}`, "error"); }
   }
 
   persistSessionState();
@@ -2997,7 +3039,6 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
     ensureViewWatch();
     scheduleViewCheck(500);
   }
-  for (const deliver of deliveries) deliver();
 }
 
 const AskOptionSchema = Type.Object({
@@ -3256,6 +3297,16 @@ export const __test__ = {
 
 export default function subagentsExtension(pi: ExtensionAPI) {
   latestPi = pi;
+  const director = isMainSession() ? registerDirector(pi, {
+    available: () => isRexAvailable() && !!latestCtx?.sessionManager.getSessionFile(),
+    directory: ctx => getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId()),
+    lookup: (dir, name) => {
+      const entry = resolveNameInRegistry(dir, name);
+      return entry ? { ...entry, resumable: existsSync(entry.sessionFile) && !!readSubagentLoadout(entry.sessionFile) } : undefined;
+    },
+    busy: name => reservedNames.has(name) || [...runningSubagents.values()].some(r => r.name === name),
+  }) : undefined;
+  if (director) directors.set(pi, director);
   // Capture the UI context for widget updates
   pi.on("session_start", (event, ctx) => {
     latestCtx = ctx;
@@ -3278,6 +3329,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     const reason = (event as any)?.reason ?? "startup";
     // Defer so pi finishes starting the session before results are delivered.
     setTimeout(() => {
+      if (latestCtx !== ctx || persistArtifactDir === null) return;
       void reattachSubagents(pi, reason)
         .catch((err) => {
           latestCtx?.ui?.notify?.(`Subagents: could not reattach: ${err?.message ?? String(err)}`, "warning");
@@ -3452,13 +3504,16 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // every name already in the registry — so names stay unique across the
         // whole session, running or finished. Reserve the chosen name
         // synchronously (before any await) so parallel spawns don't collide.
-        let reservedName: string | null = null;
         if (!params.name?.trim()) {
           const registryNames = new Set(Object.keys(readNameRegistry(parentArtifactDir)));
           params.name = uniqueRunningName(params.agent, registryNames);
-          reservedName = params.name;
-          reservedNames.add(reservedName);
         }
+        const reservedName = params.name;
+        if (reservedNames.has(reservedName) || [...runningSubagents.values()].some(r => r.name === reservedName)) {
+          throw new Error(`Worker ${reservedName} is already running or starting`);
+        }
+        const assignment = director?.claim(_toolCallId, reservedName);
+        reservedNames.add(reservedName);
 
         // A failed subagent with this name still has its pane open: a fresh
         // spawn under the same name replaces it.
@@ -3473,7 +3528,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // (or launch fails) — from then on uniqueRunningName tracks it.
         let running;
         try {
-          running = await launchSubagent(params, ctx);
+          running = await launchSubagent(params, ctx, assignment);
         } catch (err: any) {
           const message = err?.message ?? String(err);
           return {
@@ -3481,7 +3536,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             details: { error: message, name: params.name },
           };
         } finally {
-          if (reservedName) reservedNames.delete(reservedName);
+          reservedNames.delete(reservedName);
         }
 
         // Persist name → session so subagent_message({ name }) can resume this
@@ -3866,7 +3921,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const name = requestedName; // identity preservation: the resumed run reclaims its name
         const { autoExit, interactive } = resolveResumeLaunchBehavior();
         const startTime = Date.now();
-        const id = Math.random().toString(16).slice(2, 10);
+        const assignment = director?.claim(_toolCallId, name, true);
+        if (reservedNames.has(name)) throw new Error(`Worker ${name} is already starting`);
+        const id = assignment?.runId ?? Math.random().toString(16).slice(2, 10);
 
         // Resolve the name to its session file via this session's registry.
         const parentArtifactDir = getArtifactDir(
@@ -3932,7 +3989,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         // Replay the model, identity, and default-deny tool/extension sandbox.
         try {
-          applySandboxToParts(parts, loadout, { artifactDir, name });
+          applySandboxToParts(parts, loadout, { artifactDir, name, runId: id });
         } catch (err: any) {
           const msg = err?.message ?? String(err);
           return { content: [{ type: "text" as const, text: msg }], details: { error: msg } };
@@ -3943,8 +4000,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         let resumeMsgFile: string | undefined;
         if (params.message) {
-          const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-          resumeMsgFile = join(artifactDir, "subagent-resume", `${safeFileName(name, "resume")}-${msgTimestamp}.md`);
+          resumeMsgFile = join(artifactDir, "subagent-resume", `${safeFileName(name, "resume")}-${id}.md`);
           mkdirSync(dirname(resumeMsgFile), { recursive: true });
           writeFileSync(resumeMsgFile, message, "utf8");
           parts.push(`@${resumeMsgFile}`);
@@ -3969,7 +4025,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const launchScriptFile = join(
           artifactDir,
           "subagent-scripts",
-          `${safeFileName(name, "resume")}-resume-${Date.now()}.sh`,
+          `${safeFileName(name, "resume")}-resume-${id}.sh`,
         );
         const script = buildLaunchScript({
           header: [
@@ -3987,24 +4043,26 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           pidFile,
         });
 
-        // Resuming a failed subagent replaces its old (kept-open) pane.
-        const stale = failedSubagents.get(name);
-        if (stale) {
-          failedSubagents.delete(name);
-          await closeSubagentBlock(gctx, stale.blockId).catch(() => {});
-        }
-
+        // Hold the name across both awaits, so no other launch can write this transcript.
         let block: { blockId: string; layerId: string | null };
+        reservedNames.add(name);
         try {
+          const stale = failedSubagents.get(name);
+          if (stale) {
+            failedSubagents.delete(name);
+            await closeSubagentBlock(gctx, stale.blockId).catch(() => {});
+          }
           block = await openSubagentBlock({ sessionId, name, scriptFile: launchScriptFile, script, cwd: loadout.cwd ?? ctx.cwd });
         } catch (err: any) {
           const msg = `Failed to open a Rex pane to resume "${name}": ${err?.message ?? String(err)}`;
           return { content: [{ type: "text" as const, text: msg }], details: { error: msg } };
+        } finally {
+          reservedNames.delete(name);
         }
 
         // Register as a running subagent for widget tracking
         const running: RunningSubagent = {
-          id,
+          id, director: assignment,
           name,
           task: message,
           agent: loadout.agent ?? undefined,
@@ -4197,7 +4255,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           header = `${titleSegment}${theme.fg("error", reason)} ${theme.fg("dim", `· ${elapsed}`)}`;
         } else {
           const toolPart = stats ? `${stats.toolCount} tools · ${elapsed}` : elapsed;
-          header = `${titleSegment}${theme.fg("dim", toolPart)}`;
+          const review = details.taskId ? `${details.taskId} · awaiting review · ` : "";
+          header = `${titleSegment}${theme.fg("dim", review + toolPart)}`;
         }
 
         // Usage line: ↑in ↓out R… W… $cost · context-gauge (color-coded by %).

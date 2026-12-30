@@ -255,7 +255,7 @@ describe("/reload while a subagent runs", () => {
         return hasUI;
       },
       ui: { setWidget: noop, notify: noop },
-      sessionManager: { getSessionId: () => "s", getSessionDir: () => dir },
+      sessionManager: { getSessionId: () => "s", getSessionDir: () => dir, getBranch: () => [] },
     };
     const rexBlock = process.env.REX_BLOCK;
     delete process.env.REX_BLOCK; // session_start then skips its Rex setup

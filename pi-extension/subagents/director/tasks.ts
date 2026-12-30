@@ -49,6 +49,7 @@ interface Task {
 
 interface BoardState {
   version: 1;
+  workspace?: string;
   brief: string;
   /** Never removed or reordered: task N is at index N - 1. */
   tasks: Task[];
@@ -99,7 +100,7 @@ function isTask(v: unknown, index: number): boolean {
 }
 
 function isBoardState(v: unknown): v is BoardState {
-  if (!isObject(v) || v.version !== 1 || typeof v.brief !== "string") return false;
+  if (!isObject(v) || v.version !== 1 || !isOptionalString(v.workspace) || typeof v.brief !== "string") return false;
   if (!Array.isArray(v.tasks) || !v.tasks.every(isTask)) return false;
   const tasks = v.tasks as Task[];
   const runIds = tasks.flatMap((t) => t.attempts.map((a) => a.runId));
@@ -211,14 +212,14 @@ export class Board {
   private state: BoardState;
 
   /** Throws when the saved board can't be read or trusted, and leaves the file alone. */
-  constructor(dir: string) {
+  constructor(dir: string, workspace?: string) {
     this.path = join(dir, "director-tasks.json");
     let raw: string;
     try {
       raw = readFileSync(this.path, "utf8");
     } catch (e: any) {
       if (e?.code !== "ENOENT") throw new Error(`Cannot read task board ${this.path}: ${e?.message ?? e}`);
-      this.state = { version: 1, brief: "", tasks: [] };
+      this.state = { version: 1, workspace, brief: "", tasks: [] };
       return;
     }
     let problem = "unsupported version or invalid data";
@@ -233,6 +234,8 @@ export class Board {
     }
     throw new Error(`Task board ${this.path} is corrupt (${problem}). Fix or remove it to continue.`);
   }
+
+  get workspace(): string | undefined { return this.state.workspace; }
 
   create(input: { title: string; checks: string[]; files?: string[]; depends?: string[] }): string {
     return this.change((state) => {
