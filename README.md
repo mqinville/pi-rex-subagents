@@ -28,6 +28,9 @@ This is a Rex-only port of [pi-interactive-subagents](https://github.com/amosblo
 | `/heswiredin [directive]` | Toggle director mode, or enable it and submit a directive |
 | `/heswiredin on` / `/heswiredin off` | Explicitly enter or leave director mode |
 | `/heswiredin status` / `/heswiredin tasks` | Inspect the mode and tool selection, or show the task board |
+| `/heswiredin limit 2` / `/heswiredin budget 5` | Set the session's worker slots or soft USD threshold (`budget off` clears it) |
+| `/heswiredin pause` / `/heswiredin resume` | Hold or release new director launches, without interrupting workers |
+| `/heswiredin cancel T4` / `/heswiredin prioritize T4` | Withdraw a queued assignment or move it to the front |
 | `/subagent <agent> [task]` | Spawn a sub-agent directly |
 | `/subagents-view minimize` | Minimize the sub-agent layer (programs keep running) |
 | `/subagents-view restore` | Bring it back |
@@ -50,11 +53,30 @@ Use a persistent main pi session in Rex. Switch modes while the parent is idle a
 
 The director can `read`, coordinate workers, manage tasks and ask questions. The extension limits active tools **and** blocks other tool calls at execution time, including nested calls. It does not grant previously disabled worker tools. This is a division of responsibilities, not a sandbox: workers retain their own profiles and permissions. Parent-only review extensions do not automatically run in workers. File declarations catch overlaps between running assignments; they do not isolate checkouts or lock files.
 
-- **Tasks:** the director sets a shared brief, creates tasks with acceptance checks and dependencies, then assigns ready tasks to named workers. Only verified prerequisites count. The director chooses when to dispatch; there is no queue, scheduler or automatic spending limit.
+- **Tasks:** the director sets a shared brief, creates tasks with acceptance checks and dependencies, then authorizes named assignments. Only verified prerequisites count. Creating a task alone never starts work.
 - **Review:** each assignment asks for a final JSON report with the task ID, summary, paths, checks and blockers. A successful process exit means *awaiting review*, even if the report is missing or invalid. The director reads relevant files, requests independent checks as needed and records evidence for a specific run. Verification is a judgment, not user approval or proof that a test ran.
 - **Corrections:** the director can send the work back to the original session. Each retry gets a fresh run ID; stale results cannot verify a newer attempt. Reopening verified work invalidates dependent reviews. If a session cannot be resumed, inspect partial work before assigning a new owner with a reason.
 - **Leaving:** disabling the mode does not stop workers or erase tasks. Director-owned results remain visible without waking the unrestricted parent. Existing unrelated workers retain their normal behavior. Re-enter to continue.
 - **Recovery:** mode and previous tools follow the pi session branch; forks start off. The board and workers belong to the parent session, not a transcript branch: `/tree` does not undo real work. `artifacts/<sessionId>/director-tasks.json` and `director-results/` hold the board and pending results. After `/reload` or resume, inspect `/heswiredin tasks` if a dispatch was interrupted. A moved board must be managed from its original workspace. Use one parent process per session.
+
+### Scheduling and spending
+
+```text
+/heswiredin on
+/heswiredin limit 2
+/heswiredin budget 5
+Create separate API, web and docs tasks and a test task depending on API and web. Assign the first three to separate workers now. Queue the test worker in advance. Review and verify the API and web runs before tests start.
+/heswiredin tasks
+```
+
+The recommended defaults are **2 direct workers, no budget**. Limits are saved with this parent's board; no config file is needed. Only slash commands change them. Lowering the limit or pausing doesn't evict workers. `/heswiredin off` stops scheduling and restores ordinary subagent behavior and the previous tools. Turning it back on counts any existing direct workers and keeps the queue and policy.
+
+- `director_task assign(id, owner, agent)` authorizes ready work and queues excess. `queue` takes the same arguments and also permits unverified dependencies or a file overlap. `correct(id, text)` queues a correction for the original worker, resuming its saved conversation and permissions when available. A rejected result stays rejected even if the correction is cancelled.
+- The queue is in authorization order. The oldest **eligible** ticket wins: a blocked entry keeps its position but doesn't strand free slots. `/heswiredin tasks` shows queue positions, blocking dependencies or files, current runs, capacity, pause reason and usage. `cancel` withdraws a ticket, not the task or a running process. `prioritize` moves it first without overriding any check. Both are available to the director too. Cancel before editing a queued task; changing the shared brief requires an empty queue.
+- One direct worker occupies one slot from reservation through process exit. This includes ad hoc spawns and resumes, interactive workers, unanswered questions and interrupted workers parked in their panes. Answer, steer or close the pane to let them finish. Rex may keep a closed pane alive for undo; a director worker keeps its slot until it stops. Exited failures, saved conversations and work awaiting verification cost no slots. Ad hoc launches at capacity are refused, not silently queued. Live steering and answers do not start another process and are not gated. Nested workers belong to their immediate parent's session, not this queue: a worker waiting for a child cannot exhaust the child's capacity. **Neither limit is a process-tree cap.**
+- Worker usage is the sum of Pi records in each direct worker transcript once, across all runs and branches, excluding inherited fork history. Input, output and both cache counts are reported separately. USD is Pi's recorded model cost (generally calculated from pricing, not a bill). Unknown pricing, missing data and Claude Code usage are marked incomplete; the known subtotal is not the full cost. Totals include prior ordinary workers in this session but not the director, grandchildren, or provider work not logged by Pi. Old overwritten registrations from before this version cannot be reconstructed.
+- `budget` is a **soft dispatch threshold**, not a hard cap. Usage is checked at admission, on worker events and when inspecting the board. A reached threshold or unknown cost with a budget set pauses new launches. Running requests can overshoot. Inspect usage before raising the amount or using `budget off`; `resume` alone does not override a budget. A local model recorded at zero without an explicit provider charge also counts as unknown.
+- **Recovery:** the queue survives reload and restart. Existing workers reattach automatically. Pi exposes guarded nested calls only inside a tool context, so a restored queue waits for the first `director_task` call in the new runtime (ask the director to show the board). The same applies after `/tree` or aborting a pending authorization. `/heswiredin tasks` itself is read-only. Dispatch uses current Pi permission hooks and checks the saved profile, prompt and resume identity. If they changed, cancel and authorize again. A launch consumes its ticket before opening a pane; a one-shot permit allows the process to start only after recovery records are saved. An unconfirmed run is not replayed. Inspect the pane and board before retrying or clearing a recovery hold. A stale board lock after a crash requires confirming no other parent is running before removing the named `.lock` file and reloading.
 
 ### Selecting in the Subagents box
 
@@ -73,7 +95,7 @@ The mouse works in pi's fullscreen mode. In regular mode the terminal keeps mous
 
 | Tool | Description |
 | --- | --- |
-| `director_task` | *(director mode only)* `brief`, `create`, `show`, `update`, `assign`, `correct`, `verify`, `reopen`. Assign and correct launch asynchronously. |
+| `director_task` | *(director mode only)* `brief`, `create`, `show`, `update`, `assign`, `queue`, `cancel`, `prioritize`, `correct`, `verify`, `reopen`. Assignments launch asynchronously. |
 | `subagent` | Spawn a sub-agent in its own Rex pane (async) |
 | `subagent_message` | Message a sub-agent by name. Steers it if it is running, resumes its session if it has finished |
 | `subagent_interrupt` | Cancel a running sub-agent's current turn by name, including a stuck tool call, keeping its session and pane. Optional new instructions are sent once the stop is confirmed |
@@ -352,6 +374,7 @@ If another package also registers a `subagent` tool (for example `npm:pi-subagen
 npm install
 npm test                  # unit tests (Rex mocked)
 npm run typecheck
+node --test --test-concurrency=1 test/integration/director*.test.ts  # real Pi/Rex, scripted local provider
 npm run test:integration  # real Rex, scratch sessions; the lifecycle tests make cheap LLM calls
 ```
 
