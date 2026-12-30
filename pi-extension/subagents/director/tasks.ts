@@ -9,6 +9,7 @@
  */
 import { closeSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { writeJsonAtomic } from "../state.ts";
 import type { Report } from "./reports.ts";
 
@@ -59,6 +60,8 @@ export interface Ticket {
   replaceMissing: boolean;
   /** Continue the worker's existing session instead of launching a new one. */
   resume: boolean;
+  /** Fresh per authorization, even after cancelling and requeueing identical work. */
+  authorization?: string;
   /** Fingerprint of the agent profile the launch was authorized with. */
   profile: string;
 }
@@ -133,7 +136,8 @@ const hasOnly = (v: object, keys: string[]) => Object.keys(v).every((k) => keys.
 function isTicket(v: unknown): v is Ticket {
   return (
     isObject(v) &&
-    hasOnly(v, ["id", "owner", "agent", "reason", "replaceMissing", "resume", "profile"]) &&
+    hasOnly(v, ["id", "owner", "agent", "reason", "replaceMissing", "resume", "profile", "authorization"]) &&
+    (v.authorization === undefined || isText(v.authorization)) &&
     [v.id, v.owner, v.agent, v.profile].every(isText) &&
     (v.reason === undefined || isText(v.reason)) &&
     typeof v.replaceMissing === "boolean" &&
@@ -156,6 +160,7 @@ function isPolicy(v: unknown): v is Policy {
 function assertQueue(state: BoardState): void {
   const queue = state.queue ?? [];
   if (new Set(queue.map((t) => t.id)).size !== queue.length) throw new Error("A task is queued twice");
+  if (new Set(queue.map(t => t.owner)).size !== queue.length) throw new Error("A worker is queued twice");
   for (const ticket of queue) {
     prepare(state, ticket);
     if (latest(find(state, ticket.id))?.status === "awaiting review") {
@@ -440,6 +445,7 @@ export class Board {
         ...(reason?.trim() ? { reason: reason.trim() } : {}),
       };
       if (!isTicket(entry)) throw new Error(`Invalid ticket for ${ticket.id}`);
+      if (state.queue?.some(t => t.owner === entry.owner)) throw new Error(`${entry.owner} is reserved for queued work`);
       prepare(state, entry);
       const attempt = latest(task);
       if (attempt?.status === "awaiting review") invalidate(attempt, `a correction was queued: ${entry.reason}`);
@@ -472,8 +478,12 @@ export class Board {
   }
 
   /** Start a queued task: its ticket is used up and the attempt recorded in one write. Returns the worker's brief. */
-  take(id: string, runId: string): string {
-    return this.change((state) => begin(state, dequeue(state, id), runId));
+  take(id: string, runId: string, expected?: Ticket): string {
+    return this.change(state => {
+      const ticket = dequeue(state, id);
+      if (expected && !isDeepStrictEqual(expected, ticket)) throw new Error(`${id} authorization changed`);
+      return begin(state, ticket, runId);
+    });
   }
 
   /** Shared context for every worker started from now on. Empty clears it. Frozen while anything is queued. */
@@ -632,6 +642,13 @@ export class Board {
     return attempts.findLast(
       (a) => a.owner === worker?.owner && a.agent === worker.agent && a.outcome !== "launch failed",
     )?.runId;
+  }
+
+  /** Missing registrations must not turn past spending into a known zero. */
+  recordedOwners(): Set<string> {
+    return new Set(this.state.tasks.flatMap(t => t.attempts
+      .filter(a => a.status !== "running" && a.outcome !== "launch failed")
+      .map(a => a.owner)));
   }
 
   /** Run IDs that haven't finished. */

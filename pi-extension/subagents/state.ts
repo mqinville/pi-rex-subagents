@@ -168,6 +168,19 @@ export function sessionStatePath(artifactDir: string): string {
 export function readSessionState(artifactDir: string): PersistedSessionState | null {
   const s = readJson<PersistedSessionState>(sessionStatePath(artifactDir));
   if (!s || s.version !== 1 || !Array.isArray(s.running)) return null;
+  // Never silently collapse two records into one live slot, or reattach a
+  // director receipt under a different run identity. Old records without
+  // director metadata and optional sidecars remain valid.
+  const ids = new Set<string>();
+  const blocks = new Set<string>();
+  for (const run of s.running) {
+    if (!run || ![run.id, run.name, run.blockId, run.sessionFile].every(v => typeof v === "string" && v.length > 0) ||
+        ids.has(run.id) || blocks.has(run.blockId) ||
+        (run.director !== undefined && (run.director?.runId !== run.id ||
+          (run.director.taskId !== undefined && typeof run.director.taskId !== "string")))) return null;
+    ids.add(run.id);
+    blocks.add(run.blockId);
+  }
   return {
     version: 1,
     group: s.group ?? { layerId: null, mode: "floating", restoreBounds: null },

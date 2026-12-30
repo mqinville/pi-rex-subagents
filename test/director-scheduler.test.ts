@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { buildLaunchScript } from "../pi-extension/subagents/index.ts";
+import { readSessionState, sessionStatePath } from "../pi-extension/subagents/state.ts";
 import { Board, type Ticket } from "../pi-extension/subagents/director/tasks.ts";
 import { Scheduler, type Workers } from "../pi-extension/subagents/director/scheduler.ts";
 import { registerDirector } from "../pi-extension/subagents/director/index.ts";
@@ -25,7 +26,8 @@ function fixture(t: TestContext) {
     available: () => true, lookup: () => undefined, busy: owner => live.has(owner),
     live: () => [...live.keys()].map(name => ({ name, sessionFile: join(dir, name) })),
     occupied: () => live.size, profile: () => "same",
-    launch: async (ticket, _, { runId }) => {
+    launch: async (ticket, _, { runId }, commit) => {
+      commit();
       assert.ok(!live.has(ticket.owner));
       live.set(ticket.owner, runId);
       launches.push(ticket.id);
@@ -139,6 +141,64 @@ test("shutdown drains only the already committed launch; startup accounts for re
   assert.equal(new Board(dir).queue.length, 0);
 });
 
+test("shutdown detaches a pending permission dialog; its late approval cannot consume the ticket", async t => {
+  const { workers, scheduler, dir, add, launches } = fixture(t);
+  const id = add();
+  const permission = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const start = workers.launch;
+  workers.launch = async (...args) => { entered.resolve(); await permission.promise; await start(...args); };
+  const drain = scheduler.wake();
+  await entered.promise;
+  await scheduler.stop();
+  permission.resolve();
+  await drain;
+  assert.deepEqual(launches, []);
+  assert.equal(new Board(dir).queue[0].id, id);
+});
+
+test("a permission prompt cannot bypass a later cancellation or profile change", async t => {
+  const { workers, scheduler, board, add, launches } = fixture(t);
+  const first = add();
+  const second = add();
+  const permission = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const start = workers.launch;
+  workers.launch = async (...args) => { entered.resolve(); await permission.promise; await start(...args); };
+  const drain = scheduler.wake();
+  await entered.promise;
+  board.cancel(first);
+  workers.profile = () => "new toolset";
+  permission.resolve();
+  await drain;
+  assert.deepEqual(launches, []);
+  assert.match(scheduler.status(), /cancel and reauthorize/);
+  board.cancel(second);
+  await scheduler.wake();
+  assert.equal(scheduler.gate(), undefined);
+});
+
+test("late permission cannot claim a replacement, even an otherwise identical ticket", async t => {
+  const { workers, scheduler, board, add, launches } = fixture(t);
+  const id = add();
+  const original = board.queue[0];
+  const replacement = { ...original, authorization: "new" };
+  const acknowledgements: Ticket[] = [];
+  const start = workers.launch;
+  workers.launch = async (...args) => {
+    acknowledgements.push(args[0]);
+    if (acknowledgements.length === 1) {
+      board.cancel(id);
+      board.enqueue(replacement);
+      assert.throws(() => board.take(id, "stale", original), /authorization changed/);
+    }
+    await start(...args);
+  };
+  await scheduler.wake();
+  assert.deepEqual(acknowledgements, [original, replacement]);
+  assert.deepEqual(launches, [id]);
+});
+
 test("unknown cost and threshold block new assignments and ad hoc starts, even after restart", async t => {
   const { scheduler, dir, board, add, launches, workers, hooks } = fixture(t);
   const file = join(dir, "session.jsonl");
@@ -163,7 +223,7 @@ test("unknown cost and threshold block new assignments and ad hoc starts, even a
   assert.deepEqual(launches, [a]);
 });
 
-test("permission rejection or mutation never queues; raw worker calls share the gate only while on", async t => {
+test("permission checks run at dispatch; raw worker calls share the gate only while on", async t => {
   const { dir, workers, live } = fixture(t);
   const callbacks: Record<string, Function[]> = {};
   let active = ["subagent"];
@@ -172,7 +232,7 @@ test("permission rejection or mutation never queues; raw worker calls share the 
     on: (event: string, fn: Function) => (callbacks[event] ??= []).push(fn),
     getActiveTools: () => active, setActiveTools: (tools: string[]) => { active = tools; },
     getAllTools: () => ["subagent", "director_task"].map(name => ({ name })),
-    registerTool: (def: any) => { tool = def; }, registerCommand: (_: string, def: any) => { command = def; }, appendEntry() {},
+    registerTool: (def: any) => { tool = def; }, registerCommand: (_: string, def: any) => { command = def; }, appendEntry() {}, sendMessage() {},
   };
   const ctx: any = { isIdle: () => true, hasPendingMessages: () => false, ui: { notify() {}, setStatus() {} },
     sessionManager: { getSessionId: () => "parent", getEntries: () => [], getBranch: () => [] } };
@@ -183,16 +243,29 @@ test("permission rejection or mutation never queues; raw worker calls share the 
   await command.handler("limit 1", ctx);
   live.set("parked", "live");
   assert.throws(() => director.claim("raw"), /no free slots/);
+  let permission = "allow";
+  ctx.executeTool = (name: string, args: any) => {
+    if (permission === "deny") return { isError: true, result: { content: [{ type: "text", text: "denied" }] } };
+    const assignment = director.scheduled("call/1", name, permission === "mutate" ? { ...args, agent: "other" } : args)!;
+    live.set(args.name, assignment.runId);
+    return { result: { details: { id: assignment.runId } } };
+  };
   const execute = (p: object) => tool.execute("call", p, undefined, undefined, ctx);
   await execute({ action: "create", title: "work", checks: ["check"] });
   const params = { action: "assign", id: "T1", agent: "worker", owner: "new" };
-  ctx.executeTool = () => ({ isError: true, result: { content: [{ type: "text", text: "denied" }] } });
-  await assert.rejects(execute(params), /denied/);
-  ctx.executeTool = (name: string, args: any) => director.approve("call/1", name, { ...args, agent: "other" });
-  await assert.rejects(execute(params), /changed/);
-  assert.deepEqual(new Board(dir).queue, []);
-  ctx.executeTool = (name: string, args: any) => { assert.ok(director.approve("call/2", name, args)); return {}; };
   await execute(params);
+  permission = "deny";
+  live.clear();
+  director.wake();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(new Board(dir).show("T1"), /launch failed[\s\S]*denied/);
+  permission = "mutate";
+  await execute({ ...params, text: "try again" });
+  assert.match(new Board(dir).show("T1"), /changed during authorization/);
+  assert.equal(live.size, 0);
+  permission = "allow";
+  live.set("parked", "live");
+  await execute({ ...params, text: "authorized" });
   assert.equal(new Board(dir).queue.length, 1);
   await command.handler("off", ctx);
   assert.equal(director.claim("raw"), undefined);
@@ -200,9 +273,104 @@ test("permission rejection or mutation never queues; raw worker calls share the 
   director.wake();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(live.size, 0);
+  live.set("parked", "live");
   await command.handler("on", ctx);
+  live.clear();
+  ctx.sessionManager.getBranch = () => [{ type: "custom", customType: "heswiredin-mode", data: { active: true, sessionId: "parent", tools: ["subagent"] } }];
+  for (const fn of callbacks.session_tree) fn({}, ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(live.size, 0, "branch navigation must disconnect the executor");
+  await execute({ action: "show" });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(live.size, 1);
+
+  // Abort the parent tool before session_shutdown, while the permission
+  // extension is still waiting for its own shutdown handler.
+  live.clear();
+  await execute({ action: "create", title: "second", checks: ["check"] });
+  const abort = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const dialog = Promise.withResolvers<void>();
+  ctx.executeTool = async (name: string, args: any) => {
+    entered.resolve();
+    await dialog.promise;
+    return director.scheduled("last/1", name, args);
+  };
+  const result = tool.execute("last", { ...params, id: "T2", owner: "later" }, abort.signal, undefined, ctx);
+  await entered.promise;
+  abort.abort();
+  await assert.rejects(result, /abort/i);
+  for (const fn of callbacks.session_shutdown) await fn({}, ctx);
+  dialog.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(new Board(dir).queue[0].id, "T2");
+});
+
+test("denies duplicate queued names, missing registry after restart and exact decimal thresholds", async t => {
+  const { scheduler, dir, board, add, launches, workers, hooks } = fixture(t);
+  const a = add();
+  const b = board.create({ title: "job", checks: ["test"] });
+  assert.throws(() => board.enqueue({ ...board.queue[0], id: b }), /reserved/);
+  const file = join(dir, "session.jsonl");
+  const registry = join(dir, "subagent-registry.json");
+  writeFileSync(registry, JSON.stringify({ [a]: { sessionFile: file } }));
+  writeFileSync(file, `{"type":"session"}\n` + (JSON.stringify({ type: "usage", usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, cost: { total: 0.1 } } }) + "\n").repeat(10));
+  scheduler.control("budget 1");
+  await scheduler.wake();
+  assert.match(scheduler.gate()!, /reached/);
+  assert.deepEqual(launches, []);
+  board.take(a, "run");
+  board.finish("run", "completed", "done");
+  rmSync(registry);
+  const fresh = new Scheduler(new Board(dir), dir, workers, hooks);
+  assert.match(fresh.gate()!, /unknown/);
+  assert.match(fresh.status(true), /missing prior sessions/);
+});
+
+test("rejects ambiguous persisted worker identities before restoring capacity", t => {
+  const dir = scratch(t);
+  const run = { id: "run", name: "worker", blockId: "block:1", sessionFile: "/session" };
+  const load = (...running: object[]) => {
+    writeFileSync(sessionStatePath(dir), JSON.stringify({ version: 1, running }));
+    return readSessionState(dir);
+  };
+  assert.ok(load(run), "legacy worker");
+  assert.equal(load(run, run), null);
+  assert.equal(load(run, { ...run, id: "different" }), null);
+  assert.equal(load({ ...run, director: { runId: "stale" } }), null);
+});
+
+test("recovered queue waits for a new Pi tool context and respects that runtime's permissions", async t => {
+  const { dir, add, workers, board } = fixture(t);
+  const id = add();
+  board.setPolicy({ limit: 1, budget: 1, paused: false });
+  const callbacks: Record<string, Function[]> = {};
+  let tool: any;
+  const warnings: string[] = [];
+  const pi = {
+    on: (event: string, fn: Function) => (callbacks[event] ??= []).push(fn),
+    getActiveTools: () => ["subagent", "director_task"], setActiveTools() {},
+    registerTool: (def: any) => { tool = def; }, registerCommand() {}, sendMessage() {},
+  };
+  const ctx: any = { ui: { notify: (s: string) => warnings.push(s), setStatus() {} },
+    sessionManager: { getSessionId: () => "parent", getHeader: () => ({ parentSession: "/original" }),
+      getEntries: () => [undefined, "original"].map(parentSessionId => ({ type: "custom_message", customType: "subagent_result", details: { parentSessionId, sessionFile: "/inherited" } })),
+      getBranch: () => [
+      { type: "custom", customType: "heswiredin-mode", data: { sessionId: "parent", active: true, tools: ["subagent"] } },
+    ] } };
+  const director = registerDirector(pi as any, { ...workers, directory: () => dir });
+  for (const fn of callbacks.session_start) fn({ reason: "startup" }, ctx);
+  director.recover(ctx, [], false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(new Board(dir).queue.length, 1);
+  assert.match(warnings[0], /reconnect/);
+  let calls = 0;
+  ctx.executeTool = () => { calls++; return { isError: true, result: { content: [{ type: "text", text: "permission denied" }] } }; };
+  await tool.execute("new-call", { action: "show" }, undefined, undefined, ctx);
+  director.wake();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.match(new Board(dir).show(id), /launch failed[\s\S]*permission denied/);
 });
 
 test("a gated Rex script needs a one-shot commit permit, including after an ambiguous launch", t => {

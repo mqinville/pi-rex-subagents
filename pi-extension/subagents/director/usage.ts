@@ -63,8 +63,12 @@ export class UsageMeter {
   readonly #sources = new Map<string, Map<string, Source>>();
 
   /** `dir` is the artifact dir holding the parent session's registry. Never throws on bad data. */
-  read(dir: string, live: readonly LiveWorker[]): UsageTotals {
+  read(dir: string, live: readonly LiveWorker[], expectedOwners: ReadonlySet<string> = new Set(), expectedFiles: ReadonlySet<string> = new Set()): UsageTotals {
     const { sources, problems } = this.#collect(dir, live);
+    const known = new Set([...sources.values()].map(source => source.name));
+    if ([...expectedOwners].some(name => !known.has(name)) || [...expectedFiles].some(file => !sources.has(resolve(file)))) {
+      problems.push("Worker registry is missing prior sessions. Usage is incomplete.");
+    }
     const running = new Set(live.map((worker) => resolve(worker.sessionFile)));
     const totals: UsageTotals = {
       input: 0,

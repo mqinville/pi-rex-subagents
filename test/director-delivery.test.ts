@@ -22,7 +22,10 @@ function session(dir: string, active: boolean, delivered: string[] = []) {
     on: (name: string, fn: Function) => { if (name === "session_start") starts.push(fn); },
     registerTool() {}, registerCommand() {}, getActiveTools: () => [], getAllTools: () => [], setActiveTools() {},
     sendMessage: (msg: unknown, opts: unknown) => sent.push({ msg, opts }),
-  } as any, { directory: () => dir, available: () => true, lookup: () => undefined, busy: () => false });
+  } as any, {
+    directory: () => dir, available: () => true, lookup: () => undefined, busy: () => false,
+    live: () => [], occupied: () => 0, profile: () => "unchanged",
+  });
   for (const fn of starts) fn({ reason: "reload" }, ctx);
   return { director, sent, ctx };
 }
@@ -49,6 +52,9 @@ test("recover a crash between receipt, board update and queued steer without dou
   assert.equal(next.sent[0].opts.triggerTurn, false, "restart does not auto-run a turn");
   assert.match(new Board(dir).show(), /verified/);
   const acknowledged = session(dir, true, ["a1"]);
+  // Legacy results didn't carry parentSessionId. Even a fork can have its
+  // own already-delivered receipts; accounting provenance must not replay them.
+  acknowledged.ctx.sessionManager.getHeader = () => ({ parentSession: "/original" });
   acknowledged.director.recover(acknowledged.ctx, [], true);
   assert.equal(acknowledged.sent.length, 0);
   assert.deepEqual(inbox.pending(new Set()), []);

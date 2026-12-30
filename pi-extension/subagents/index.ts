@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -2920,6 +2920,7 @@ function deliverResult(
         name: running.name,
         task: running.task,
         agent: running.agent,
+        parentSessionId: latestCtx?.sessionManager.getSessionId(),
         exitCode: result.exitCode,
         elapsed: result.elapsed,
         status: result.status,
@@ -3083,6 +3084,7 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
   for (const running of restored) {
     if (running.director && delivered?.has(running.id)) {
       runningSubagents.delete(running.id);
+      directors.get(pi)?.wake();
       continue;
     }
     const exists = await blockExists(running.blockId).catch(() => null);
@@ -3404,14 +3406,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       const paths = entry ? [entry.sessionFile, entry.runId] : resolveSubagentPaths({ agent, task: message }, definition as AgentDefinition);
       return createHash("sha256").update(JSON.stringify([owner, agent, message, paths, definition, extConfig.toolExtensions, extConfig.childExtensions])).digest("hex");
     },
-    launch: async (ticket, message, assignment): Promise<void> => {
-      const name = ticket.owner;
-      const result = ticket.resume
-        ? await messageTool.execute(assignment.runId, { name, message }, undefined, undefined, latestCtx!, assignment)
-        : await spawnTool.execute(assignment.runId, { name, agent: ticket.agent, task: message }, undefined, undefined, latestCtx!, assignment);
-      const details = result.details as { id?: string; error?: string };
-      if (details.id !== assignment.runId) throw new Error(details.error ?? "Worker did not launch");
-    },
     directory: ctx => getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId()),
     lookup: (dir, name) => {
       const entry = resolveNameInRegistry(dir, name);
@@ -3511,7 +3505,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   // + explicit -e). See launchSubagent().
 
   // ── subagent tool ──
-  const spawnTool = {
+  pi.registerTool({
       name: "subagent",
       label: "Subagent",
       description:
@@ -3532,10 +3526,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
       parameters: SubagentParams,
 
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext, scheduled?: Assignment) {
-        if (!scheduled && director?.approve(_toolCallId, "subagent", params)) {
-          return { content: [{ type: "text" as const, text: "Worker authorization checked" }], details: {} };
-        }
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const scheduled = director?.scheduled(_toolCallId, "subagent", params);
         // Prevent self-spawning (e.g. planner spawning another planner)
         const currentAgent = process.env.PI_SUBAGENT_AGENT;
         if (params.agent && currentAgent && params.agent === currentAgent) {
@@ -3762,8 +3754,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const text = typeof first?.text === "string" ? first.text : "";
         return new Text(theme.fg("dim", text), 0, 0);
       },
-    } satisfies ToolDefinition<typeof SubagentParams>;
-  pi.registerTool(spawnTool);
+    });
 
   // ── ask_user_question tool (main session only) ──
   registerAskUserQuestion(pi);
@@ -3953,11 +3944,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     });
 
   // ── subagent_message tool ──
-  const MessageParams = Type.Object({
-    name: Type.String({ description: "Exact display name of the subagent to steer or resume." }),
-    message: Type.String({ description: "The follow-up instruction for this worker." }),
-  });
-  const messageTool = {
+  pi.registerTool({
       name: "subagent_message",
       label: "Message Subagent",
       description:
@@ -3974,7 +3961,16 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "Message a subagent by name: steers it if running, resumes it if finished (same name either way). " +
         "`name` and `message` are required. Steering returns immediately; resuming delivers its result later as a steer message. " +
         "Do not poll (not even with subagent_status) or fabricate results.",
-      parameters: MessageParams,
+      parameters: Type.Object({
+        name: Type.String({
+          description:
+            "Exact display name of the subagent. Steers it if it is still running; resumes its session if it has finished.",
+        }),
+        message: Type.String({
+          description:
+            "The message to deliver: a follow-up instruction for a running subagent, or the next task for a resumed session.",
+        }),
+      }),
 
       renderCall(args, theme) {
         const target = args.name ?? "(unknown)";
@@ -4016,10 +4012,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         return new Text(theme.fg("dim", text), 0, 0);
       },
 
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext, scheduled?: Assignment) {
-        if (!scheduled && director?.approve(_toolCallId, "subagent_message", params)) {
-          return { content: [{ type: "text" as const, text: "Resume authorization checked" }], details: {} };
-        }
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const scheduled = director?.scheduled(_toolCallId, "subagent_message", params);
         const requestedName = params.name?.trim();
         if (!requestedName) {
           const err = "Provide the subagent's `name` to steer (if running) or resume (if finished).";
@@ -4229,8 +4223,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           },
         };
       },
-    } satisfies ToolDefinition<typeof MessageParams>;
-  pi.registerTool(messageTool);
+    });
 
   // ── Rex view commands ──
 

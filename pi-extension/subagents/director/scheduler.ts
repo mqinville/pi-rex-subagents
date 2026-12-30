@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Board, Ticket } from "./tasks.ts";
 import { reportInstructions } from "./reports.ts";
 import { UsageMeter } from "./usage.ts";
 import type { Assignment } from "./delivery.ts";
+
+export class ContextChanged extends Error {}
 
 export interface Workers {
   available(): boolean;
@@ -11,7 +14,8 @@ export interface Workers {
   live(): { name: string; sessionFile: string; cli?: string }[];
   occupied(): number;
   profile(ticket: Ticket, message: string): string;
-  launch(ticket: Ticket, message: string, assignment: Assignment): Promise<void>;
+  /** Call commit synchronously after Pi's permission hooks, before touching Rex. */
+  launch(ticket: Ticket, message: string, assignment: Assignment, commit: () => void): Promise<void>;
 }
 
 export function prompt(board: Board, ticket: Ticket) {
@@ -29,7 +33,9 @@ export class Scheduler {
   private draining?: Promise<void>;
   private dirty = false;
   private stopped = false;
+  private committing = false;
   private fault = "";
+  private invalid?: { id: string; reason: string };
   private lastPause = "";
 
   private board: Board;
@@ -37,6 +43,8 @@ export class Scheduler {
   private workers: Workers;
   private hooks: {
     disabled(): string | undefined;
+    connected?(): boolean;
+    expectedFiles?: ReadonlySet<string>;
     allows(tool: string): boolean;
     refresh(): void;
     warn(message: string): void;
@@ -50,13 +58,20 @@ export class Scheduler {
     this.hooks = hooks;
   }
 
-  private usage() { return this.meter.read(this.dir, this.workers.live()); }
+  private usage() {
+    return this.meter.read(this.dir, this.workers.live(), this.board.recordedOwners(), this.hooks.expectedFiles);
+  }
 
   private pause(usage: ReturnType<UsageMeter["read"]>) {
     const { paused, budget } = this.board.policy;
     if (this.fault) return this.fault;
+    if (this.invalid) {
+      if (this.board.queue.some(t => t.id === this.invalid!.id)) return this.invalid.reason;
+      this.invalid = undefined;
+    }
     if (paused) return "user hold; /heswiredin resume after inspection";
-    if (budget !== undefined && (usage.unknown || usage.cost >= budget)) {
+    // Don't admit another worker for a rounding residue (e.g. 10 × $0.10).
+    if (budget !== undefined && (usage.unknown || usage.cost >= budget * (1 - 1e-12))) {
       return `budget $${budget} ${usage.unknown ? "cannot be checked (unknown cost)" : "reached"}; /heswiredin budget <USD|off>`;
     }
   }
@@ -74,7 +89,7 @@ export class Scheduler {
   status(detail = false) {
     const u = this.usage();
     const { limit, budget } = this.board.policy;
-    const pause = this.hooks.disabled() || this.pause(u);
+    const pause = this.hooks.disabled() || this.pause(u) || (this.board.queue.length && this.hooks.connected?.() === false ? "restored; use director_task show to reconnect" : "");
     const price = `$${u.cost.toFixed(6)}${u.unknown ? " + unknown" : ""}`;
     const summary = `${this.workers.occupied()}/${limit} slots · ${this.board.queue.length} queued · ${price}${budget ? ` / $${budget}` : ""}${pause ? ` · paused: ${pause}` : ""}`;
     if (!detail) return summary;
@@ -108,6 +123,34 @@ export class Scheduler {
     return this.status();
   }
 
+  private next() {
+    return this.board.queue.find(t => !this.board.blocked(t.id) && !this.workers.busy(t.owner));
+  }
+
+  private async dispatch(ticket: Ticket, message: string) {
+    const runId = randomUUID();
+    const eligible = () => !this.gate() && this.hooks.connected?.() !== false && isDeepStrictEqual(this.next(), ticket);
+    const commit = () => {
+      if (this.committing || !eligible()) throw new Error("Assignment no longer eligible");
+      this.board.take(ticket.id, runId, ticket);
+      this.committing = true;
+    };
+    try {
+      await this.workers.launch(ticket, message, { taskId: ticket.id, runId }, commit);
+      if (!this.committing) throw new Error("Worker did not claim its assignment");
+    } catch (error) {
+      // Shutdown, cancellation, reprioritization and changes in readiness can
+      // all happen during a permission prompt. Never consume a stale ticket.
+      if (!this.committing) {
+        if (error instanceof ContextChanged || !eligible()) return;
+        commit(); // a definitive permission/launch rejection is a failed attempt
+      }
+      if (this.workers.busy(ticket.owner)) throw error;
+      this.board.finish(runId, "launch failed", String(error));
+      if (!this.stopped) this.hooks.failed(`${ticket.id} · ${ticket.owner} · launch failed: ${error}`);
+    } finally { this.committing = false; }
+  }
+
   wake(): Promise<void> {
     if (this.stopped) return Promise.resolve();
     this.dirty = true;
@@ -116,23 +159,18 @@ export class Scheduler {
       try {
         do {
           this.dirty = false;
-          while (!this.stopped && this.board.queue.length && !this.gate()) {
-            const ticket = this.board.queue.find(t => !this.board.blocked(t.id) && !this.workers.busy(t.owner));
+          while (!this.stopped && this.hooks.connected?.() !== false && this.board.queue.length && !this.gate()) {
+            const ticket = this.next();
             if (!ticket) break;
-            if (!this.hooks.allows(toolFor(ticket))) throw new Error(`${toolFor(ticket)} is no longer enabled`);
             const message = prompt(this.board, ticket);
-            if (this.workers.profile(ticket, message) !== ticket.profile) {
-              throw new Error(`${ticket.id}: worker profile, session or prompt changed; cancel and reauthorize`);
-            }
-            const runId = randomUUID();
-            this.board.take(ticket.id, runId);
             try {
-              await this.workers.launch(ticket, message, { taskId: ticket.id, runId });
+              if (!this.hooks.allows(toolFor(ticket))) throw new Error(`${toolFor(ticket)} is no longer enabled`);
+              if (this.workers.profile(ticket, message) !== ticket.profile) throw new Error("worker profile, session or prompt changed");
             } catch (error) {
-              if (this.workers.busy(ticket.owner)) throw error;
-              this.board.finish(runId, "launch failed", String(error));
-              this.hooks.failed(`${ticket.id} · ${ticket.owner} · launch failed: ${error}`);
+              this.invalid = { id: ticket.id, reason: `${ticket.id}: ${error}; cancel and reauthorize` };
+              break;
             }
+            await this.dispatch(ticket, message);
           }
           if (this.stopped || this.hooks.disabled()) break;
           const reason = this.pause(this.usage()) ?? "";
@@ -150,6 +188,8 @@ export class Scheduler {
 
   async stop() {
     this.stopped = true;
-    await this.draining;
+    // A permission dialog can depend on a later shutdown handler. Only wait
+    // for a launch that has passed permission and may have a Rex pane.
+    if (this.committing) await this.draining;
   }
 }
