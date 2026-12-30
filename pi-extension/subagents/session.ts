@@ -198,6 +198,14 @@ export interface NameRegistryEntry {
   /** Short reason for a failed, cancelled or lost run. */
   outcomeDetail?: string;
   finishedAt?: number;
+  /** Sessions that ran under this name before a fresh spawn replaced them, oldest first. */
+  previous?: ReplacedSession[];
+}
+
+/** What is kept of a replaced entry: enough to still count its usage. */
+export interface ReplacedSession {
+  sessionFile: string;
+  cli?: string | null;
 }
 
 export const MAX_REGISTRY_TASK_LENGTH = 4_000;
@@ -210,21 +218,43 @@ export function nameRegistryPath(artifactDir: string): string {
   return join(artifactDir, "subagent-registry.json");
 }
 
+/** Where registerName moves a registry it could not parse, instead of overwriting it. */
+export function corruptRegistryPath(artifactDir: string): string {
+  return `${nameRegistryPath(artifactDir)}.corrupt`;
+}
+
+/** Read a name registry, telling an absent one (empty) from an unreadable one (corrupt). */
+export function readNameRegistryChecked(artifactDir: string): { registry: NameRegistry; corrupt: boolean } {
+  try {
+    const parsed = JSON.parse(readFileSync(nameRegistryPath(artifactDir), "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { registry: {}, corrupt: true };
+    return { registry: parsed as NameRegistry, corrupt: false };
+  } catch (err) {
+    return { registry: {}, corrupt: (err as NodeJS.ErrnoException)?.code !== "ENOENT" };
+  }
+}
+
 /** Read a spawner session's name registry, or {} if absent/corrupt. */
 export function readNameRegistry(artifactDir: string): NameRegistry {
-  try {
-    const p = nameRegistryPath(artifactDir);
-    if (!existsSync(p)) return {};
-    const parsed = JSON.parse(readFileSync(p, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return parsed as NameRegistry;
-  } catch {
-    return {};
+  return readNameRegistryChecked(artifactDir).registry;
+}
+
+/** The sessions a new entry for `sessionFile` replaces: the current one and its own predecessors. */
+function replacedSessions(current: NameRegistryEntry | undefined, sessionFile: string): ReplacedSession[] {
+  if (!current || typeof current !== "object") return [];
+  const all = [...(Array.isArray(current.previous) ? current.previous : []), current];
+  const kept = new Map<string, ReplacedSession>();
+  for (const old of all) {
+    if (typeof old?.sessionFile !== "string" || old.sessionFile === sessionFile) continue;
+    kept.set(old.sessionFile, { sessionFile: old.sessionFile, ...(old.cli ? { cli: old.cli } : {}) });
   }
+  return [...kept.values()];
 }
 
 /**
  * Register (or overwrite) a name → session mapping for a spawner session.
+ * An overwritten entry's session stays listed in `previous`, and a corrupt
+ * registry is moved aside, so neither silently drops out of usage totals.
  * Writes atomically (temp file + rename) so a concurrent reader never sees a
  * partial registry.
  */
@@ -235,9 +265,11 @@ export function registerName(
 ): void {
   try {
     mkdirSync(artifactDir, { recursive: true });
-    const registry = readNameRegistry(artifactDir);
-    registry[name] = entry;
+    const { registry, corrupt } = readNameRegistryChecked(artifactDir);
     const p = nameRegistryPath(artifactDir);
+    if (corrupt) renameSync(p, corruptRegistryPath(artifactDir));
+    const previous = replacedSessions(registry[name], entry.sessionFile);
+    registry[name] = previous.length > 0 ? { ...entry, previous } : entry;
     const tmp = `${p}.tmp-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
     writeFileSync(tmp, JSON.stringify(registry, null, 2), "utf8");
     renameSync(tmp, p);
@@ -765,4 +797,79 @@ export function summarizeSessionEntries(entries: readonly SessionEntry[]): Sessi
   }
 
   return stats;
+}
+
+export interface SessionUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  /** USD, summed over the records that have a price. */
+  cost: number;
+  /** Some model work has no recorded tokens or price, so the totals are a lower bound. */
+  unknown: boolean;
+}
+
+/**
+ * What a session itself used, on every branch: assistant messages, tool results
+ * that did model work, usage entries, and compaction/branch summaries. These
+ * are the records pi counts in its own session totals.
+ *
+ * A forked session starts with a copy of its parent's history. That was paid
+ * for by the parent and is left out: the header is stamped when the fork is
+ * seeded, so everything copied is at least as old as the header.
+ *
+ * Pi records an unpriced model as a zero cost, the same as a free one. Tokens
+ * at zero cost are therefore unknown, unless the provider itself billed zero.
+ */
+export function measureSessionUsage(entries: readonly SessionEntry[]): SessionUsage {
+  const total: SessionUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, unknown: false };
+  const header = entries.find((entry) => entry.type === "session");
+  const seededAt = typeof header?.parentSession === "string" ? Date.parse(String(header.timestamp)) : NaN;
+
+  const amount = (value: unknown): number => {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+    total.unknown = true;
+    return 0;
+  };
+
+  for (const entry of entries) {
+    if (Date.parse(String(entry.timestamp)) <= seededAt) continue;
+
+    let raw: unknown;
+    let required = false; // model work certainly happened, so usage must be there
+    if (entry.type === "message") {
+      const message = entry.message as { role?: unknown; usage?: unknown; content?: unknown } | undefined;
+      if (message?.role !== "assistant" && message?.role !== "toolResult") continue;
+      raw = message.usage;
+      required = message.role === "assistant" && Array.isArray(message.content) && message.content.length > 0;
+    } else if (entry.type === "usage") {
+      raw = entry.usage;
+      required = true;
+    } else if (entry.type === "compaction" || entry.type === "branch_summary") {
+      raw = entry.usage;
+      required = entry.fromHook !== true; // an extension's summary may not have used a model
+    } else continue;
+
+    if (!raw || typeof raw !== "object") {
+      if (required || raw != null) total.unknown = true;
+      continue;
+    }
+    const usage = raw as Record<string, unknown>;
+    const input = amount(usage.input);
+    const output = amount(usage.output);
+    const cacheRead = amount(usage.cacheRead);
+    const cacheWrite = amount(usage.cacheWrite);
+    total.input += input;
+    total.output += output;
+    total.cacheRead += cacheRead;
+    total.cacheWrite += cacheWrite;
+
+    const price = usage.cost as { total?: unknown; totalFromProvider?: unknown } | null | undefined;
+    const cost = amount(price?.total);
+    total.cost += cost;
+    const used = input + output + cacheRead + cacheWrite > 0;
+    if (cost === 0 && price?.totalFromProvider !== true && (used || required)) total.unknown = true;
+  }
+  return total;
 }

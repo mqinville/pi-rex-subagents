@@ -20,11 +20,13 @@
 import { readFileSync, statSync } from "node:fs";
 import { sanitizeText } from "./ask-user.ts";
 import {
+  measureSessionUsage,
   readSessionEntriesTolerant,
   summarizeSessionEntries,
   type NameRegistryEntry,
   type SessionEntry,
   type SessionStats,
+  type SessionUsage,
 } from "./session.ts";
 import { boundedId, previewToolArgs, shorten, type InFlightToolCall } from "./tool-calls.ts";
 import type { SubagentActivityState } from "./activity.ts";
@@ -147,8 +149,14 @@ function clock(ms: number | null): string {
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
 }
 
-function tokens(n: number): string {
+export function tokens(n: number): string {
   return n < 1000 ? String(n) : n < 10_000 ? `${(n / 1000).toFixed(1)}k` : `${Math.round(n / 1000)}k`;
+}
+
+/** A cost in USD. An incomplete one is shown as a lower bound, never as $0. */
+export function formatCost(cost: number, unknown: boolean): string {
+  if (!unknown) return `$${cost.toFixed(4)}`;
+  return cost > 0 ? `at least $${cost.toFixed(4)} (incomplete)` : "unknown";
 }
 
 function bytes(text: string): number {
@@ -165,18 +173,21 @@ export interface SessionInfo {
   /** Null when the session can't be read (no file, or a Claude Code subagent). */
   entries: SessionEntry[] | null;
   stats: SessionStats | null;
+  /** The session's own usage, without history copied into a fork. Absent when it was not read. */
+  usage?: SessionUsage | null;
   missing: boolean;
   partialLastLine: boolean;
   badLines: number;
 }
 
 export function readSessionInfo(sessionFile: string | null | undefined): SessionInfo {
-  if (!sessionFile) return { entries: null, stats: null, missing: true, partialLastLine: false, badLines: 0 };
+  if (!sessionFile) return { entries: null, stats: null, usage: null, missing: true, partialLastLine: false, badLines: 0 };
   const read = readSessionEntriesTolerant(sessionFile);
-  if (read.missing) return { entries: null, stats: null, missing: true, partialLastLine: false, badLines: 0 };
+  if (read.missing) return { entries: null, stats: null, usage: null, missing: true, partialLastLine: false, badLines: 0 };
   return {
     entries: read.entries,
     stats: summarizeSessionEntries(read.entries),
+    usage: measureSessionUsage(read.entries),
     missing: false,
     partialLastLine: read.partialLastLine,
     badLines: read.badLines,
@@ -411,10 +422,16 @@ function stateOf(record: SubagentRecord, now: number): { group: Group; text: str
   return finishedState(record, now);
 }
 
+/** Lines that could not be read may hold usage. A half-written last line only counts once the run is over. */
+function sessionCost(record: SubagentRecord, info: SessionInfo, usage: SessionUsage): string {
+  return formatCost(usage.cost, usage.unknown || info.badLines > 0 || (info.partialLastLine && !record.live));
+}
+
 function costText(record: SubagentRecord, info: SessionInfo): string {
   if (record.live?.cli === "claude" || record.registry?.cli === "claude") return "cost unavailable";
-  if (!info.stats) return "cost unavailable";
-  return `$${info.stats.cost.toFixed(4)}`;
+  if (!info.usage) return "cost unavailable";
+  const cost = sessionCost(record, info, info.usage);
+  return cost.startsWith("$") ? cost : `cost ${cost}`;
 }
 
 function title(record: SubagentRecord): string {
@@ -529,14 +546,15 @@ export function formatDetails(
     );
   } else {
     head.push(`Session file: ${sessionFile ? clean(sessionFile, 400) : "unknown"}${info.missing ? " (not found: steps, tokens and cost are unavailable)" : ""}`);
-    if (info.stats) {
+    if (info.stats && info.usage) {
       const s = info.stats;
+      const u = info.usage;
       const usage = [
         `model ${s.model ? clean(s.model, 80) : "unknown"}`,
         `${plural(s.toolCount, "tool call")}`,
-        `tokens in ${tokens(s.inputTokens)}, out ${tokens(s.outputTokens)}, cache read ${tokens(s.cacheReadTokens)}, cache write ${tokens(s.cacheWriteTokens)}`,
+        `tokens in ${tokens(u.input)}, out ${tokens(u.output)}, cache read ${tokens(u.cacheRead)}, cache write ${tokens(u.cacheWrite)}`,
         ...(s.contextTokens > 0 ? [`context ${tokens(s.contextTokens)}`] : []),
-        `cost $${s.cost.toFixed(4)}`,
+        `cost ${sessionCost(record, info, u)}`,
       ];
       head.push(`Usage: ${usage.join(" · ")}${resumed ? " (whole session, all runs)" : ""}`);
     }
