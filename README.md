@@ -28,6 +28,9 @@ This is a Rex-only port of [pi-interactive-subagents](https://github.com/amosblo
 | `/heswiredin [directive]` | Toggle director mode, or enable it and submit a directive |
 | `/heswiredin on` / `/heswiredin off` | Explicitly enter or leave director mode |
 | `/heswiredin status` / `/heswiredin tasks` | Inspect the mode and tool selection, or show the task board |
+| `/heswiredin review T1 [offset]` | Inspect the isolated checkout's Git evidence and cleanup eligibility |
+| `/heswiredin integrate T1 <full worker SHA>` | Preview and confirm the exact Git integration, or reconcile a previous interrupted approval |
+| `/heswiredin cleanup T1` | Remove only the unchanged, owned, integrated worktree after safety checks |
 | `/heswiredin limit 2` / `/heswiredin budget 5` | Set the session's worker slots or soft USD threshold (`budget off` clears it) |
 | `/heswiredin pause` / `/heswiredin resume` | Hold or release new director launches, without interrupting workers |
 | `/heswiredin cancel T4` / `/heswiredin prioritize T4` | Withdraw a queued assignment or move it to the front |
@@ -51,13 +54,27 @@ This is a Rex-only port of [pi-interactive-subagents](https://github.com/amosblo
 
 Use a persistent main pi session in Rex. Switch modes while the parent is idle and has no messages queued. `WIRED IN` in the footer shows live task counts; the Subagents box still shows the actual workers. You can chat, change requirements, answer questions and use the panes as usual. A directive while already on starts another request. Switching off restores the previous active tool set, not a preset.
 
-The director can `read`, coordinate workers, manage tasks and ask questions. The extension limits active tools **and** blocks other tool calls at execution time, including nested calls. It does not grant previously disabled worker tools. This is a division of responsibilities, not a sandbox: workers retain their own profiles and permissions. Parent-only review extensions do not automatically run in workers. File declarations catch overlaps between running assignments; they do not isolate checkouts or lock files.
+The director can `read`, coordinate workers, manage tasks and ask questions. The extension limits active tools **and** blocks other tool calls at execution time, including nested calls. It does not grant previously disabled worker tools. This is a division of responsibilities, not a sandbox: workers retain their own profiles and permissions. Parent-only review extensions do not automatically run in workers. File declarations catch overlaps between running shared assignments; they don't lock files. Opt into [worker worktrees](docs/worker-worktrees.md) for filesystem separation.
 
-- **Tasks:** the director sets a shared brief, creates tasks with acceptance checks and dependencies, then authorizes named assignments. Only verified prerequisites count. Creating a task alone never starts work.
+- **Tasks:** the director sets a shared brief, creates tasks with acceptance checks and dependencies, then authorizes named assignments. Only verified prerequisites count; isolated prerequisites also require integration. Creating a task alone never starts work.
 - **Review:** each assignment asks for a final JSON report with the task ID, summary, paths, checks and blockers. A successful process exit means *awaiting review*, even if the report is missing or invalid. The director reads relevant files, requests independent checks as needed and records evidence for a specific run. Verification is a judgment, not user approval or proof that a test ran.
 - **Corrections:** the director can send the work back to the original session. Each retry gets a fresh run ID; stale results cannot verify a newer attempt. Reopening verified work invalidates dependent reviews. If a session cannot be resumed, inspect partial work before assigning a new owner with a reason.
 - **Leaving:** disabling the mode does not stop workers or erase tasks. Director-owned results remain visible without waking the unrestricted parent. Existing unrelated workers retain their normal behavior. Re-enter to continue.
 - **Recovery:** mode and previous tools follow the pi session branch; forks start off. The board and workers belong to the parent session, not a transcript branch: `/tree` does not undo real work. `artifacts/<sessionId>/director-tasks.json` and `director-results/` hold the board and pending results. After `/reload` or resume, inspect `/heswiredin tasks` if a dispatch was interrupted. A moved board must be managed from its original workspace. Use one parent process per session.
+
+### Isolated coding workers
+
+```text
+/heswiredin on
+/heswiredin limit 2
+Assign two named workers with isolated:true to edit different parts of parser.ts. Have them commit and test in their own worktrees. Queue a shared test task depending on both. Review the Git evidence and give me the two approval commands.
+/heswiredin tasks
+/heswiredin review T1
+/heswiredin integrate T1 <full reviewed worker SHA>
+/heswiredin cleanup T1
+```
+
+Shared is still the default. Isolated assignments get **committed HEAD at dispatch**, not staged, unstaged, untracked or ignored files. Nothing is stashed or copied from the live checkout. The director can review and verify, **not approve**. Confirm each integration yourself with the parent clean and workers idle. Conflicts keep both checkouts for correction. Cleanup is separate and never automatic. See the [workflow, prerequisites, safety limits and recovery guide](docs/worker-worktrees.md).
 
 ### Scheduling and spending
 
@@ -95,7 +112,7 @@ The mouse works in pi's fullscreen mode. In regular mode the terminal keeps mous
 
 | Tool | Description |
 | --- | --- |
-| `director_task` | *(director mode only)* `brief`, `create`, `show`, `update`, `assign`, `queue`, `cancel`, `prioritize`, `correct`, `verify`, `reopen`. Assignments launch asynchronously. |
+| `director_task` | *(director mode only)* `brief`, `create`, `show`, `update`, `assign`, `queue`, `cancel`, `prioritize`, `correct`, `review`, `verify`, `reopen`. Assignments launch asynchronously. |
 | `subagent` | Spawn a sub-agent in its own Rex pane (async) |
 | `subagent_message` | Message a sub-agent by name. Steers it if it is running, resumes its session if it has finished |
 | `subagent_interrupt` | Cancel a running sub-agent's current turn by name, including a stuck tool call, keeping its session and pane. Optional new instructions are sent once the stop is confirmed |
