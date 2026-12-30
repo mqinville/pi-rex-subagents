@@ -23,6 +23,16 @@ export interface WorkerScript {
   paths: string[];
   /** Used once a user message contains `marker`. */
   correction?: { marker: string; command: string };
+  /** Reject the request after the command with this message, so the run fails. */
+  fail?: string;
+}
+
+/** The `usage` object of a chat completion. */
+export interface Usage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  prompt_tokens_details?: { cached_tokens: number; cache_write_tokens: number };
 }
 
 export interface RecordedRequest {
@@ -34,6 +44,8 @@ export interface RecordedRequest {
 
 interface Reply {
   text?: string;
+  /** Answer with a non-retryable HTTP error. Not a scripting problem, so not in `errors`. */
+  failure?: string;
   calls?: Array<ToolCall & { id: string }>;
 }
 
@@ -52,6 +64,8 @@ export class ScriptedProvider {
   /** Step ID → tools declared to the parent model when it took the step. */
   readonly stepTools = new Map<string, string[]>();
   private readonly steps = new Map<string, ToolCall[]>();
+  /** Reported for every worker reply. */
+  workerUsage: Usage = { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 };
   private server: Server | undefined;
 
   addStep(id: string, calls: ToolCall[]): void {
@@ -74,8 +88,14 @@ export class ScriptedProvider {
           };
           this.requests.push(request);
           const reply = request.model === "parent" ? this.parentReply(request) : this.workerReply(request);
+          if (reply.failure) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { message: reply.failure } }));
+            return;
+          }
+          const usage = request.model === "worker" ? this.workerUsage : undefined;
           res.writeHead(200, { "content-type": "text/event-stream" });
-          res.end(sse(request.model, reply));
+          res.end(sse(request.model, reply, usage));
         } catch (error) {
           this.errors.push(error instanceof Error ? error.message : String(error));
           res.writeHead(400, { "content-type": "application/json" });
@@ -124,6 +144,8 @@ export class ScriptedProvider {
     const output = messages.slice(lastUser + 1).find((m) => m.role === "tool");
     if (!output) return { calls: [{ id: `call_w${messages.length}`, name: "bash", args: { command } }] };
 
+    if (worker.fail) return { failure: worker.fail };
+
     const report = {
       taskId: worker.taskId,
       summary: `Finished ${worker.marker}`,
@@ -135,7 +157,11 @@ export class ScriptedProvider {
   }
 }
 
-function sse(model: string, reply: Reply): string {
+function sse(
+  model: string,
+  reply: Reply,
+  usage: Usage = { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+): string {
   const chunk = (fields: object) =>
     `data: ${JSON.stringify({ id: "chatcmpl-scripted", object: "chat.completion.chunk", created: 0, model, ...fields })}\n\n`;
   const choice = (delta: object, finish_reason: string | null = null) =>
@@ -150,7 +176,7 @@ function sse(model: string, reply: Reply): string {
     choice({ role: "assistant", content: reply.text ?? null }),
     ...(calls ? [choice({ tool_calls: calls })] : []),
     choice({}, calls ? "tool_calls" : "stop"),
-    chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } }),
+    chunk({ choices: [], usage }),
     "data: [DONE]\n\n",
   ].join("");
 }

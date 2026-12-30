@@ -1,7 +1,7 @@
 /**
  * Pi extension loaded only into the parent of the director test. It appends
  * what the test can't see from outside to `probe.jsonl` in the project:
- * session starts, idle/busy changes and the exact active tools.
+ * session starts, idle/busy changes, notifications and the exact active tools.
  *
  *   /probe-tools <label> [+tool] [-tool]   change the active tools, then record them
  *   /probe-offer <tool>                    offer a tool to the model for one run, after
@@ -15,7 +15,16 @@ export default function (pi: ExtensionAPI) {
   const record = (cwd: string, entry: object) =>
     appendFileSync(join(cwd, "probe.jsonl"), JSON.stringify(entry) + "\n");
 
-  pi.on("session_start", (event, ctx) => record(ctx.cwd, { kind: "start", reason: event.reason }));
+  pi.on("session_start", (event, ctx) => {
+    // Command output (such as /heswiredin tasks) is a notification, so keep a copy.
+    const { ui, cwd } = ctx;
+    const notify = ui.notify.bind(ui);
+    ui.notify = (message, type) => {
+      record(cwd, { kind: "notify", message });
+      notify(message, type);
+    };
+    record(cwd, { kind: "start", reason: event.reason });
+  });
   pi.on("agent_start", (_event, ctx) => record(ctx.cwd, { kind: "busy" }));
   pi.on("agent_settled", (_event, ctx) => record(ctx.cwd, { kind: "idle" }));
 

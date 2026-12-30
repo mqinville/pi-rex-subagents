@@ -10,31 +10,13 @@
  *
  * The stages build on each other: once one fails, the rest are skipped.
  */
-import { after, before, describe, it, type TestContext } from "node:test";
+import { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { buildLaunchScript } from "../../pi-extension/subagents/index.ts";
-import { pasteAndSubmit } from "../../pi-extension/subagents/rex.ts";
-import { callId, ScriptedProvider, textOf, type ToolCall } from "./fixtures/scripted-provider.ts";
-import {
-  cleanupTestEnv,
-  createTestEnv,
-  EXTENSION_SOURCE,
-  floatingLayers,
-  openTab,
-  readScreen,
-  rexAvailable,
-  sleep,
-  uniqueId,
-  waitFor,
-  type TestEnv,
-} from "./harness.ts";
-
-const PROBE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "director-probe.ts");
-/** Longest wait for any single event. Most take a second or two. */
-const WAIT = 20_000;
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { textOf, type ToolCall } from "./fixtures/scripted-provider.ts";
+import { DirectorSession, WAIT, waitForShell } from "./fixtures/director-session.ts";
+import { floatingLayers, rexAvailable, sleep, uniqueId, waitFor, type TestEnv } from "./harness.ts";
 
 /** The only tools a director may have. */
 const DIRECTOR_TOOLS = [
@@ -54,12 +36,10 @@ if (!rexAvailable()) {
 }
 
 describe("director", { skip: !rexAvailable(), timeout: 180_000 }, () => {
-  const provider = new ScriptedProvider();
-  const sessionId = `director${uniqueId()}`;
+  const session = new DirectorSession();
+  const { provider, stage, file, content, probe, send, activeTools, step, director } = session;
+  const { assertRefused, createTasks, managedResults, waitForRun } = session;
   let env: TestEnv;
-  let agentDir: string;
-  let parent: string;
-  let failed = false;
 
   let toolsBefore: string[];
   let alpha: string;
@@ -67,208 +47,19 @@ describe("director", { skip: !rexAvailable(), timeout: 180_000 }, () => {
   let gamma: string;
 
   before(async () => {
-    env = createTestEnv("director");
-    agentDir = join(env.dir, "agent-dir");
-    mkdirSync(agentDir);
-    const baseUrl = await provider.start();
-    writeFileSync(
-      join(agentDir, "models.json"),
-      JSON.stringify({
-        providers: {
-          scripted: { baseUrl, api: "openai-completions", apiKey: "unused", models: [{ id: "parent" }, { id: "worker" }] },
-        },
-      }),
-    );
-    writeFileSync(
-      join(env.dir, ".pi", "agents", "different-filename.md"),
-      [
-        "---",
-        "name: director-worker",
-        "description: Scripted worker of the director integration test",
-        "model: scripted/worker",
-        "tools: read, bash",
-        "auto-exit: true",
-        "---",
-        "",
-        "You are a test worker.",
-      ].join("\n"),
-    );
-
-    const script = join(env.dir, "parent.sh");
-    writeFileSync(
-      script,
-      buildLaunchScript({
-        header: ["director integration test parent"],
-        env: { PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
-        path: process.env.PATH,
-        cwd: env.dir,
-        argv: [
-          "pi",
-          "--no-extensions",
-          "--no-skills",
-          "--no-context-files",
-          "-e",
-          EXTENSION_SOURCE,
-          "-e",
-          PROBE,
-          "--model",
-          "scripted/parent",
-          "--session-id",
-          sessionId,
-        ],
-        exitCodeFile: join(env.dir, "parent.code"),
-        pidFile: join(env.dir, "parent.pid"),
-      }),
-      { mode: 0o755 },
-    );
-    parent = openTab(env, "director", ["/bin/bash", script]);
-    try {
-      await waitFor(() => probe("start").length > 0, WAIT, "the parent pi to start");
-    } catch (error) {
-      throw withScreen(error);
-    }
-    await sleep(1500); // the editor accepts input shortly after session_start
+    await session.start();
+    env = session.env;
   });
 
-  after(async () => {
-    if (env) cleanupTestEnv(env);
-    await provider.stop();
-  });
+  after(() => session.stop());
 
   // ── Helpers ──
 
-  function withScreen(error: unknown): Error {
-    const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
-    const problems = provider.errors.length ? `\nProvider errors:\n${provider.errors.join("\n")}` : "";
-    return new Error(`${message}${problems}\nParent screen:\n${readScreen(parent).slice(-3000)}`);
-  }
-
-  function stage(name: string, run: () => Promise<void>): void {
-    it(name, async (t: TestContext) => {
-      if (failed) return t.skip("an earlier stage failed");
-      try {
-        await run();
-        assert.deepEqual(provider.errors, []);
-      } catch (error) {
-        failed = true;
-        throw withScreen(error);
-      }
-    });
-  }
-
-  function readJsonl(path: string): any[] {
-    if (!existsSync(path)) return [];
-    return readFileSync(path, "utf8").split("\n").flatMap((line) => {
-      try {
-        return [JSON.parse(line)];
-      } catch {
-        return []; // blank or still being written
-      }
-    });
-  }
-
-  const probe = (kind: string) => readJsonl(join(env.dir, "probe.jsonl")).filter((entry) => entry.kind === kind);
-
-  function parentEntries(): any[] {
-    const root = join(agentDir, "sessions");
-    if (!existsSync(root)) return [];
-    const file = readdirSync(root, { recursive: true, encoding: "utf8" }).find((f) => f.endsWith(`_${sessionId}.jsonl`));
-    return file ? readJsonl(join(root, file)) : [];
-  }
-
-  const send = (text: string) => pasteAndSubmit(parent, text);
-
-  const waitIdle = () =>
-    waitFor(
-      () => {
-        const last = readJsonl(join(env.dir, "probe.jsonl")).findLast((e) => e.kind === "idle" || e.kind === "busy");
-        return last?.kind !== "busy";
-      },
-      WAIT,
-      "the parent to be idle",
-    );
-
-  /** Record the parent's active tools, after applying `changes` (`+tool`, `-tool`). */
-  async function activeTools(...changes: string[]): Promise<string[]> {
-    const label = uniqueId();
-    await send(["/probe-tools", label, ...changes].join(" "));
-    return waitFor(() => probe("tools").find((e) => e.label === label)?.tools as string[] | undefined, WAIT, "the tool probe");
-  }
-
-  interface StepResult {
-    text: string;
-    isError: boolean;
-  }
-
-  /** Have the parent model make `calls` in one turn. Also returns the tools it was offered. */
-  async function step(...calls: ToolCall[]): Promise<{ results: StepResult[]; offered: string[] }> {
-    const id = uniqueId();
-    provider.addStep(id, calls);
-    await send(`STEP:${id}`);
-    const results = await waitFor(
-      () => {
-        const messages = parentEntries().map((e) => e.message);
-        const found = calls.map((_, i) => messages.find((m) => m?.role === "toolResult" && m.toolCallId === callId(id, i)));
-        return found.every(Boolean) ? found : null;
-      },
-      WAIT,
-      `results of ${calls.map((c) => c.name).join(", ")}`,
-    );
-    await waitIdle();
-    return {
-      results: results.map((m) => ({ text: textOf(m), isError: m.isError === true })),
-      offered: provider.stepTools.get(id)!,
-    };
-  }
-
-  const directorTask = (args: Record<string, unknown>): ToolCall => ({ name: "director_task", args });
-
-  /** Make director_task calls in one turn; all must succeed. Returns their texts. */
-  async function director(...calls: Array<Record<string, unknown>>): Promise<string[]> {
-    const { results } = await step(...calls.map(directorTask));
-    for (const { text, isError } of results) assert.equal(isError, false, text);
-    return results.map(({ text }) => text);
-  }
-
-  async function assertRefused(call: Record<string, unknown>, reason: RegExp): Promise<void> {
-    const { results } = await step(directorTask(call));
-    assert.equal(results[0].isError, true, `refused: ${results[0].text}`);
-    assert.match(results[0].text, reason);
-  }
-
-  async function createTasks(...tasks: Array<Record<string, unknown>>): Promise<string[]> {
-    const texts = await director(...tasks.map((task) => ({ action: "create", ...task })));
-    return texts.map((text) => {
-      const id = text.match(/\bT\d+\b/)?.[0];
-      assert.ok(id, `create returns a task ID: ${text}`);
-      return id;
-    });
-  }
-
   async function statusOf(id: string): Promise<string> {
     const [text] = await director({ action: "show", id });
-    const status = text.match(new RegExp(`^${id} \\[(${STATUSES})\\]`));
+    const status = text.match(new RegExp(`^${id} \\[(${STATUSES})\\]`, "m")); // after the slot and usage lines
     assert.ok(status, `show reports a status for ${id}: ${text}`);
     return status[1];
-  }
-
-  /** Managed results delivered to the parent for a task, oldest first. */
-  const managedResults = (taskId: string) =>
-    parentEntries().filter((e) => e.type === "custom_message" && e.details?.taskId === taskId && e.details?.runId);
-
-  async function waitForRun(taskId: string, count = 1): Promise<any> {
-    const results = await waitFor(
-      () => {
-        const found = managedResults(taskId);
-        return found.length >= count ? found : null;
-      },
-      WAIT,
-      `result ${count} of ${taskId}`,
-    );
-    await waitIdle();
-    assert.equal(results.length, count, "each run is delivered once");
-    assert.equal(results[count - 1].details.status, "completed");
-    return results[count - 1].details;
   }
 
   /** A bash call that leaves a file behind if it runs. */
@@ -295,12 +86,6 @@ describe("director", { skip: !rexAvailable(), timeout: 180_000 }, () => {
   function assertToolsRestored(tools: string[]): void {
     assert.deepEqual([...tools].sort(), [...toolsBefore].sort());
   }
-
-  const file = (name: string) => join(env.dir, name);
-  const content = (name: string) => readFileSync(file(name), "utf8").trim();
-  /** Shell that waits for `name` to exist, and fails after `seconds`. */
-  const waitForShell = (name: string, seconds = 15) =>
-    `n=0; until [ -f ${name} ]; do n=$((n+1)); [ $n -gt ${seconds} ] && exit 1; sleep 1; done`;
 
   // ── Stages ──
 
