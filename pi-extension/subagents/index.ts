@@ -53,7 +53,7 @@ import {
 } from "./state.ts";
 import { registerDirector } from "./director/index.ts";
 import type { Assignment, Receipt } from "./director/delivery.ts";
-import { validateWorkspace, type Workspace } from "./director/worktree.ts";
+import { git, validateWorkspace, type Workspace } from "./director/worktree.ts";
 import { loadExtensionConfig } from "./config.ts";
 import {
   answerSummary,
@@ -681,6 +681,46 @@ function assertOutsideWorkspaces(artifactDir: string, cwd: string, own?: string)
   }
 }
 
+/** `requireRoot` task work must happen at the director's root, whatever a role or snapshot says. */
+function assertAtRoot(assignment: Assignment | undefined, cwd: string, root: string): void {
+  if (assignment?.requireRoot && !assignment.workspace && canonicalPath(cwd) !== canonicalPath(root)) {
+    throw new Error(`This task must run in ${root}, not ${cwd}`);
+  }
+}
+
+/**
+ * Bash condition, true only in the very checkout `w` records, still detached at
+ * the HEAD it has now. It runs just before Pi starts: the script may have waited
+ * for its permit long after `w` was validated.
+ */
+function workspaceGuard(w: Workspace): string {
+  const q = shellEscape;
+  const marker = join(w.admin, "pi-workspace.json");
+  const record = readFileSync(marker, "utf8").replace(/\n+$/, "");
+  const recorded = JSON.parse(record);
+  if (Object.entries(w).some(([key, value]) => recorded[key] !== value)) {
+    throw new Error(`Refused isolated workspace ${w.id}: its ownership record does not match`);
+  }
+  const head = git(w.path, "rev-parse", "--verify", "HEAD^{commit}");
+  const sameInode = (path: string, inode: string) =>
+    `[[ -d ${q(path)} && ! -L ${q(path)} ]] && read -r ino _ < <(ls -di -- ${q(path)}) && [[ "$ino" == ${q(inode)} ]]`;
+  const holds = (path: string, text: string) => `[[ -f ${q(path)} && ! -L ${q(path)} && "$(<${q(path)})" == ${q(text)} ]]`;
+  const commondir = q(join(w.admin, "commondir"));
+  return [
+    `cd ${q(w.path)}`,
+    `[[ "$(pwd -P)" == ${q(w.path)} ]]`,
+    sameInode(w.path, w.pathInode),
+    sameInode(w.admin, w.adminInode),
+    holds(join(w.path, ".git"), `gitdir: ${w.admin}`),
+    holds(join(w.admin, "gitdir"), join(w.path, ".git")),
+    `[[ -f ${commondir} && "$(cd ${q(w.admin)} && cd "$(<${commondir})" && pwd -P)" == ${q(w.common)} ]]`,
+    holds(marker, record),
+    // Exit status 1 means detached; 0 is a branch, anything else an error.
+    `{ git symbolic-ref -q HEAD >/dev/null; [[ $? == 1 ]]; }`,
+    `[[ "$(git rev-parse --verify -q 'HEAD^{commit}')" == ${q(head)} ]]`,
+  ].join(" &&\n  ");
+}
+
 /**
  * Throw unless a finished session may be resumed here. A session isolated at
  * launch resumes only through the director, in that same workspace; a shared one
@@ -703,6 +743,7 @@ function checkResumeWorkspace(
     }
     checkWorkspace(w, { ...run, taskId: assignment.taskId });
   }
+  assertAtRoot(assignment, loadout.cwd ?? run.cwd, run.cwd);
   assertOutsideWorkspaces(run.artifactDir, loadout.cwd ?? run.cwd, w?.id);
 }
 
@@ -756,8 +797,8 @@ export function buildLaunchScript(p: {
   exitCodeFile: string;
   pidFile: string;
   gated?: boolean;
-  /** `cwd` is a worker's own checkout: run at its root or not at all. */
-  isolated?: boolean;
+  /** A worker's own checkout, replacing `cwd`: run there or not at all. */
+  workspace?: Workspace;
 }): string {
   const q = shellEscape;
   const lines = ["#!/bin/bash", ...p.header.map((h) => `# ${h.replace(/[\r\n]+/g, " ")}`)];
@@ -774,17 +815,17 @@ export function buildLaunchScript(p: {
   lines.push(`echo $$ > ${q(p.pidFile)}`);
   if (p.path) lines.push(`export PATH=${q(p.path)}`);
   for (const [k, v] of Object.entries(p.env)) lines.push(`export ${k}=${q(v)}`);
-  if (p.isolated) {
-    if (!p.cwd) throw new Error("An isolated launch needs its workspace directory");
+  if (p.workspace) {
     // Inherited from the login shell, these would point Git at another checkout.
     lines.push(`unset ${GIT_REDIRECT_ENV.join(" ")}`);
   }
-  if (p.cwd) {
-    // Rex falls back to $HOME, and a removed checkout can leave a plain directory.
-    const guard = p.isolated ? ` && [[ "$(pwd -P)" == ${q(canonicalPath(p.cwd))} && -f .git ]]` : "";
-    lines.push(
-      `cd ${q(p.cwd)}${guard} || { echo "subagent: cannot ${p.isolated ? "use workspace" : "cd to"} "${q(p.cwd)} >&2; echo 1 > ${q(p.exitCodeFile)}; exit 1; }`,
-    );
+  const failed = (what: string) =>
+    `{ echo "subagent: cannot ${what} >&2; echo 1 > ${q(p.exitCodeFile)}; exit 1; }`;
+  if (p.workspace) {
+    // Rex falls back to $HOME, and the checkout may have been replaced.
+    lines.push(`${workspaceGuard(p.workspace)} ||\n  ${failed(`use workspace "${q(p.workspace.path)}`)}`);
+  } else if (p.cwd) {
+    lines.push(`cd ${q(p.cwd)} || ${failed(`cd to "${q(p.cwd)}`)}`);
   }
   lines.push(p.argv.map(q).join(" "));
   lines.push("code=$?");
@@ -1905,6 +1946,7 @@ async function launchSubagent(
     checkWorkspace(workspace, { session: sessionId, owner: subagentName, taskId: director?.taskId });
   }
   const targetCwdForSession = workspace?.path ?? effectiveCwd ?? ctx.cwd;
+  assertAtRoot(director, targetCwdForSession, ctx.cwd);
   assertOutsideWorkspaces(artifactDir, targetCwdForSession, workspace?.id);
   const sessionDir = getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
 
@@ -2111,7 +2153,7 @@ async function launchSubagent(
     exitCodeFile,
     pidFile,
     gated: !!director,
-    isolated: !!workspace,
+    workspace,
   });
 
   const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: targetCwdForSession });
@@ -3487,6 +3529,8 @@ function commitWorker(running: RunningSubagent) {
     if (!stateReady || writeWarning || entry?.runId !== running.id || entry.sessionFile !== running.sessionFile) {
       throw new Error("could not save worker state or registry");
     }
+    // The director's last word on task work, with nothing awaited before the release.
+    if (running.director.taskId) directors.get(latestPi!)!.permit(running.director);
     mkdirSync(`${running.pidFile}.go`);
   } catch (error) {
     latestCtx?.ui.notify(`Withheld launch of ${running.name}: ${error}. The pane will time out.`, "error");
@@ -3505,13 +3549,21 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       if (!!entry !== resume) throw new Error(`${owner}: worker session changed`);
       const definition = entry ? readSubagentLoadout(entry.sessionFile, agent) : discoverAgentDefinitions().find(d => d.name === agent);
       if (!definition) throw new Error(`Unavailable worker profile: ${agent}`);
+      // Refuse before a workspace is allocated. A resume runs from its snapshot.
+      if (ticket.isolated && !resume) {
+        const { cli, cwd } = definition as AgentDefinition;
+        if (cli === "claude") throw new Error(`Isolated workspaces are not supported for Claude Code agents: ${agent}`);
+        if (cwd) throw new Error(`An isolated worker cannot use a role with its own cwd: ${agent}`);
+      }
       const paths = entry ? [entry.sessionFile, entry.runId] : resolveSubagentPaths({ agent, task: message }, definition as AgentDefinition);
       return createHash("sha256").update(JSON.stringify([owner, agent, message, paths, definition, extConfig.toolExtensions, extConfig.childExtensions])).digest("hex");
     },
     directory: ctx => getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId()),
     lookup: (dir, name) => {
       const entry = resolveNameInRegistry(dir, name);
-      return entry ? { ...entry, resumable: existsSync(entry.sessionFile) && !!readSubagentLoadout(entry.sessionFile, entry.agent) } : undefined;
+      if (!entry) return undefined;
+      const loadout = readSubagentLoadout(entry.sessionFile, entry.agent);
+      return { ...entry, resumable: existsSync(entry.sessionFile) && !!loadout, cwd: loadout?.cwd };
     },
     busy: name => reservedNames.has(name) || [...runningSubagents.values()].some(r => r.name === name),
   }) : undefined;
@@ -4276,7 +4328,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           exitCodeFile,
           pidFile,
           gated: !!assignment,
-          isolated: !!assignment?.workspace,
+          workspace: assignment?.workspace,
         });
 
         // Hold the name across both awaits, so no other launch can write this transcript.

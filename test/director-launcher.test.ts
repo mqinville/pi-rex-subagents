@@ -1,10 +1,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
+import { createWorkspace, git, type Workspace } from "../pi-extension/subagents/director/worktree.ts";
 import {
   loadoutSidecarPath,
   readSubagentLoadout,
@@ -53,6 +56,19 @@ test("an isolated session is never resumed raw, by another session or worker, or
   assert.doesNotThrow(resume(sharedEntry, shared));
 });
 
+test("root-bound task work is not resumed from another directory", t => {
+  const root = scratch(t);
+  const resume = (cwd: string, requireRoot?: boolean) => () => checkResumeWorkspace(
+    { sessionFile: "/s.jsonl", sessionId: null },
+    { ...loadout, cwd, workspace: undefined },
+    { runId: "r", taskId: "T1", requireRoot },
+    { session: "parent", owner: "ann", artifactDir: root, cwd: root },
+  );
+  assert.throws(resume(join(root, "sub"), true), /must run in/);
+  assert.doesNotThrow(resume(root, true));
+  assert.doesNotThrow(resume(join(root, "sub")));
+});
+
 test("an owned checkout stays off limits to other workers, even after its name is reused", t => {
   const dir = scratch(t);
   const path = join(dir, "wt");
@@ -83,28 +99,70 @@ test("the loadout keeps the workspace id and rejects an unusable one", t => {
   assert.ok(read({ ...loadout, workspace: undefined }));
 });
 
-test("an isolated script runs only at the checkout root, without inherited Git redirects", t => {
-  const dir = scratch(t);
-  const path = join(dir, "it's a checkout");
+/** A real workspace and an ungated script that records where it ran. */
+function isolated(t: TestContext) {
+  const dir = realpathSync(scratch(t));
+  const parent = join(dir, "it's a repo");
+  mkdirSync(parent);
+  git(parent, "init", "--quiet");
+  git(parent, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "--allow-empty", "-m", "base");
+  const w: Workspace = createWorkspace(parent, "parent", "T1", "ann", "r1");
   const out = join(dir, "out");
   const exit = join(dir, "exit");
-  mkdirSync(path); // validated, so present, when a real script is written
-  const script = buildLaunchScript({
-    header: [], env: {}, cwd: path, isolated: true, pidFile: join(dir, "pid"), exitCodeFile: exit,
-    argv: ["/bin/sh", "-c", `echo "$(pwd -P):\${GIT_DIR-}\${GIT_WORK_TREE-}\${GIT_INDEX_FILE-}" > '${out}'`],
+  const script: string = buildLaunchScript({
+    header: [], env: {}, workspace: w, pidFile: join(dir, "pid"), exitCodeFile: exit,
+    argv: ["/bin/sh", "-c", `echo "$PWD:\${GIT_DIR-}\${GIT_WORK_TREE-}\${GIT_INDEX_FILE-}" > "$0"`, out],
   });
   const run = () => spawnSync("/bin/bash", ["-c", script], {
-    cwd: dir, timeout: 3000,
+    cwd: dir, timeout: 10_000,
     env: { ...process.env, GIT_DIR: "/x", GIT_WORK_TREE: "/y", GIT_INDEX_FILE: "/z" },
   });
+  const refused = () => {
+    assert.equal(run().status, 1);
+    assert.equal(readFileSync(exit, "utf8"), "1\n");
+    assert.ok(!existsSync(out), "Pi must not start");
+  };
+  return { dir, parent, w, out, run, refused };
+}
 
-  rmSync(path, { recursive: true });
-  assert.equal(run().status, 1); // missing
-  assert.equal(readFileSync(exit, "utf8"), "1\n");
-  mkdirSync(path);
-  assert.equal(run().status, 1); // a plain directory is not the checkout
-  assert.ok(!existsSync(out));
-  writeFileSync(join(path, ".git"), "gitdir: elsewhere\n");
-  assert.equal(run().status, 0);
-  assert.match(readFileSync(out, "utf8"), /it's a checkout:\n$/);
+test("an isolated script runs in its own checkout, without inherited Git redirects", t => {
+  const { w, out, run } = isolated(t);
+  const result = run();
+  assert.equal(result.status, 0, String(result.stderr));
+  assert.equal(readFileSync(out, "utf8"), `${w.path}:\n`);
 });
+
+const commit = (cwd: string) =>
+  git(cwd, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "--allow-empty", "-m", "more");
+
+const changes: Record<string, (s: ReturnType<typeof isolated>) => void> = {
+  "a missing checkout": ({ w }) => rmSync(w.path, { recursive: true }),
+  "a plain directory": ({ w }) => { renameSync(w.path, `${w.path}-old`); mkdirSync(w.path); },
+  "a copy with the same .git pointer": ({ w }) => {
+    renameSync(w.path, `${w.path}-old`);
+    cpSync(`${w.path}-old`, w.path, { recursive: true });
+  },
+  "another repository": ({ w }) => {
+    renameSync(w.path, `${w.path}-old`);
+    mkdirSync(w.path);
+    git(w.path, "init", "--quiet");
+  },
+  "a replaced Git directory": ({ w }) => {
+    renameSync(w.admin, `${w.admin}-old`);
+    cpSync(`${w.admin}-old`, w.admin, { recursive: true });
+  },
+  "a redirected .git pointer": ({ w }) => writeFileSync(join(w.path, ".git"), `gitdir: ${w.common}\n`),
+  "a redirected back pointer": ({ w }) => writeFileSync(join(w.admin, "gitdir"), "/elsewhere/.git\n"),
+  "a redirected common directory": ({ w }) => writeFileSync(join(w.admin, "commondir"), ".\n"),
+  "a changed marker": ({ w }) => writeFileSync(join(w.admin, "pi-workspace.json"), "{}"),
+  "a moved HEAD": ({ w }) => commit(w.path),
+  "a checked-out branch": ({ w }) => git(w.path, "checkout", "--quiet", "-b", "work"),
+};
+
+for (const [what, change] of Object.entries(changes)) {
+  test(`an isolated script does not start Pi with ${what}`, t => {
+    const s = isolated(t);
+    change(s);
+    s.refused();
+  });
+}
