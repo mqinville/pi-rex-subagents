@@ -30,7 +30,8 @@ const SUBCOMMANDS = [
   { value: "on", label: "on", description: "Turn director mode on" },
   { value: "off", label: "off", description: "Turn it off and restore the previous tools" },
   { value: "status", label: "status", description: "Show the mode, its tools and a summary" },
-  { value: "tasks", label: "tasks", description: "Show the director's tasks" },
+  { value: "tasks", label: "tasks", description: "Show tasks, queue and worker usage" },
+  ...["limit", "budget", "pause", "resume", "cancel", "prioritize"].map(value => ({ value, label: value, description: "Manage the director queue" })),
 ];
 
 const ROLE_PROMPT = `The user has switched on director mode ("wired in"). You are now the director of a team of subagents: you plan, delegate, follow up and report; subagents do the work. Where this section conflicts with your general role, this section applies. The user's and the project's instructions still apply, to you and to the work you delegate.
@@ -53,10 +54,13 @@ export interface ModeHooks {
   tasks: () => string;
   /** Current task state for the system prompt. */
   prompt: () => string;
+  control?: (input: string) => string;
+  changed?: () => void;
 }
 
 export interface DirectorMode {
   active: () => boolean;
+  allows: (tool: string) => boolean;
   /** Redraw the footer status. Safe to call at any time. */
   refresh: () => void;
 }
@@ -182,6 +186,7 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
       return "pi did not accept the director's tools.";
     }
     refresh();
+    hooks.changed?.();
     return undefined;
   }
 
@@ -229,6 +234,7 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
   pi.on("session_tree", (_event, ctx) => {
     const was = isActive();
     sync(ctx, false);
+    hooks.changed?.();
     if (was !== isActive()) {
       ctx.ui.notify(`Director mode is ${isActive() ? "on" : "off"} at this point of the session.`, "info");
     }
@@ -293,6 +299,12 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
       const input = args.trim();
       const reject = (reason: string) => ctx.ui.notify(`Director mode: ${reason}`, "warning");
 
+      if (hooks.control && /^(?:(?:limit|budget|cancel|prioritize)(?:\s+\S+)?|pause|resume)$/i.test(input)) {
+        if (!isActive()) return reject("switch on before managing the scheduler.");
+        try { ctx.ui.notify(hooks.control(input.toLowerCase()), "info"); }
+        catch (error) { reject(String(error)); }
+        return;
+      }
       // Only the whole input is a keyword: "status page is broken" is a directive.
       switch (input.toLowerCase()) {
         case "status": {
@@ -331,5 +343,5 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
     },
   });
 
-  return { active: isActive, refresh };
+  return { active: isActive, refresh, allows: tool => !!snapshot && directorTools(snapshot).includes(tool) && pi.getActiveTools().includes(tool) };
 }

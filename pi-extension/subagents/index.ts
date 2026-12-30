@@ -1,4 +1,5 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createHash } from "node:crypto";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -605,6 +606,7 @@ function formatUsageSegments(stats: SessionStats): string[] {
   if (stats.cacheReadTokens) segs.push(`R${formatTokens(stats.cacheReadTokens)}`);
   if (stats.cacheWriteTokens) segs.push(`W${formatTokens(stats.cacheWriteTokens)}`);
   if (stats.cost) segs.push(`$${stats.cost.toFixed(3)}`);
+  if (stats.unknownCost) segs.push("cost incomplete");
   return segs;
 }
 
@@ -673,10 +675,19 @@ export function buildLaunchScript(p: {
   argv: string[];
   exitCodeFile: string;
   pidFile: string;
+  gated?: boolean;
 }): string {
   const q = shellEscape;
   const lines = ["#!/bin/bash", ...p.header.map((h) => `# ${h.replace(/[\r\n]+/g, " ")}`)];
   lines.push("unset OSC7577_TOKEN");
+  // Rex can create a pane even if its reply is lost. A director process must
+  // not run until its parent has committed the block and registry. rmdir
+  // consumes the one-shot permit even if the same script is opened twice.
+  if (p.gated) {
+    const permit = q(`${p.pidFile}.go`);
+    lines.push(`for ((i=0; i<600; i++)); do [[ -d ${permit} ]] && break; sleep .1; done`);
+    lines.push(`rmdir ${permit} 2>/dev/null || { echo 'Worker launch not committed' >&2; exit 125; }`);
+  }
   lines.push(`rm -f ${q(p.exitCodeFile)}`);
   lines.push(`echo $$ > ${q(p.pidFile)}`);
   if (p.path) lines.push(`export PATH=${q(p.path)}`);
@@ -1866,6 +1877,7 @@ async function launchSubagent(
       argv,
       exitCodeFile,
       pidFile,
+      gated: !!director,
     });
 
     const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd ?? ctx.cwd });
@@ -1999,6 +2011,7 @@ async function launchSubagent(
     argv: parts,
     exitCodeFile,
     pidFile,
+    gated: !!director,
   });
 
   const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd ?? ctx.cwd });
@@ -2475,28 +2488,46 @@ function abortOutcome(signal: AbortSignal): WatchOutcome {
  * closed), the view watcher (pane closed by hand, even when Rex holds it for
  * undo), or the Claude sentinel file. Falls back to the exit-code sidecar and
  * the launch PID when Rex can't be reached; never waits on a dead process.
+ *
+ * A director run keeps its worker slot and transcript until its process is
+ * gone. A pane closed by hand keeps running for about a minute so the user can
+ * undo the close, so there a missing pane alone doesn't end the run: `rex wait`
+ * returns once Rex frees the pane, and an undone close just continues.
  */
 async function waitForOutcome(running: RunningSubagent, signal: AbortSignal): Promise<WatchOutcome> {
   const local = new AbortController();
   const sig = AbortSignal.any([signal, local.signal]);
   const races: Promise<WatchOutcome>[] = [];
+  const managed = !!running.director;
+  const processAlive = () => launchProcessAlive(running.pidFile, managed ? running.launchScriptFile : undefined);
 
   races.push(
     (async (): Promise<WatchOutcome> => {
       let attempt = 0;
+      let paneClosed = false;
       for (;;) {
         const w = await waitForBlock(running.blockId, sig);
         if (w.kind === "aborted") return abortOutcome(signal);
         if (w.kind === "exited") return { kind: "exited", exitCode: w.exitCode };
+        // Liveness first: a process that ends in between has written its exit code by then.
+        const alive = processAlive();
         const recorded = readExitCodeFile(running.exitCodeFile);
+        paneClosed ||= w.kind === "closed";
+        if (managed && recorded === null && alive && (w.kind === "closed" || w.kind === "missing")) {
+          // Short steps: this normally lasts moments (exiting) or at most Rex's undo time.
+          if (!(await sleepUnlessAborted(Math.min(5000, 250 * 2 ** Math.min(attempt++, 5)), sig))) {
+            return abortOutcome(signal);
+          }
+          continue;
+        }
         if (w.kind === "closed") return recorded !== null ? { kind: "exited", exitCode: recorded } : { kind: "closed" };
         if (w.kind === "missing") {
           if (recorded !== null) return { kind: "exited", exitCode: recorded };
-          return Date.now() - running.startTime < 15_000 ? { kind: "closed" } : { kind: "lost" };
+          return paneClosed || Date.now() - running.startTime < 15_000 ? { kind: "closed" } : { kind: "lost" };
         }
         // Rex unreachable or rex wait failed: decide from what the script left behind.
         if (recorded !== null) return { kind: "exited", exitCode: recorded };
-        if (launchProcessAlive(running.pidFile) === false) return { kind: "lost" };
+        if (alive === false) return { kind: "lost" };
         attempt++;
         if (!(await sleepUnlessAborted(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)), sig))) {
           return abortOutcome(signal);
@@ -2507,7 +2538,12 @@ async function waitForOutcome(running: RunningSubagent, signal: AbortSignal): Pr
 
   races.push(
     new Promise<WatchOutcome>((resolveClosed) => {
-      running.onClosedByHand = () => resolveClosed({ kind: "closed" });
+      running.onClosedByHand = () => {
+        if (!managed) return resolveClosed({ kind: "closed" });
+        if (processAlive() !== false) return; // held for undo, or unproven: rex wait decides
+        const recorded = readExitCodeFile(running.exitCodeFile);
+        resolveClosed(recorded !== null ? { kind: "exited", exitCode: recorded } : { kind: "closed" });
+      };
     }),
   );
 
@@ -2605,10 +2641,17 @@ function outcomeDetail(result: SubagentResult): string | undefined {
  * Turn an outcome into a result and record it. Success closes the pane; a
  * failure keeps it open (tracked in failedSubagents) so the user can read it;
  * a pane the user closed is reported as cancelled; a vanished one as lost.
+ * A director run is retired by complete(), once its process is gone.
  */
 async function finishSubagent(running: RunningSubagent, outcome: WatchOutcome, signal?: AbortSignal): Promise<SubagentResult> {
   const result = await assembleResult(running, outcome);
-  if (!running.director && !signal?.aborted) retire(running, result);
+  if (running.director) {
+    // Closing the pane ends the process, but not instantly, and the close may have failed.
+    const sig = signal ?? new AbortController().signal;
+    while (launchProcessAlive(running.pidFile, running.launchScriptFile)) {
+      if (!(await sleepUnlessAborted(250, sig))) break;
+    }
+  } else if (!signal?.aborted) retire(running, result);
   return result;
 }
 
@@ -2733,6 +2776,11 @@ async function watchSubagent(running: RunningSubagent, combined: AbortSignal): P
     return await finishSubagent(running, outcome, combined);
   } catch (err: any) {
     if (combined.aborted) return null;
+    // A watcher failure does not prove the worker stopped. Keep the durable
+    // record and slot for reattachment rather than racing a second writer.
+    if (running.director && launchProcessAlive(running.pidFile, running.launchScriptFile) !== false) {
+      throw new Error(`Cannot confirm exit of ${running.name}; slot held. Inspect its pane and /reload. ${err}`);
+    }
     markFailed(running, `watcher error: ${err?.message ?? String(err)}`);
     const failure: SubagentResult = {
       name: running.name,
@@ -2837,6 +2885,7 @@ function complete(pi: ExtensionAPI, running: RunningSubagent, result: SubagentRe
     director.settle(receipt);
     retire(running, result);
   }
+  director?.wake();
   updateWidget();
   if (receipt) director!.notify(receipt, triggerTurn);
   else deliverResult(pi, running, result, { triggerTurn });
@@ -3038,9 +3087,15 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
     }
     const exists = await blockExists(running.blockId).catch(() => null);
     if (lifetime.aborted || runningSubagents.get(running.id) !== running) return;
+    // Liveness first: a process that ends in between has written its exit code by then.
+    const alive = launchProcessAlive(running.pidFile, running.director ? running.launchScriptFile : undefined);
     const exitCode = readExitCodeFile(running.exitCodeFile);
-    const alive = launchProcessAlive(running.pidFile);
-    const decision = classifyReattach({ blockExists: exists, exitCode, processAlive: alive });
+    const decision = classifyReattach({
+      blockExists: exists,
+      exitCode,
+      processAlive: alive,
+      holdUnproven: !!running.director,
+    });
 
     if (decision === "watch") {
       // Finished while away → follow the away rule; still running → normal delivery.
@@ -3319,10 +3374,44 @@ export const __test__ = {
   },
 };
 
+/** Release the worker only once both recovery records are readable. A failed
+ * commit leaves the script gated; its timeout is collected like any failure. */
+function commitWorker(running: RunningSubagent) {
+  if (!running.director) return;
+  const entry = resolveNameInRegistry(running.registryDir!, running.name);
+  try {
+    if (!stateReady || writeWarning || entry?.runId !== running.id || entry.sessionFile !== running.sessionFile) {
+      throw new Error("could not save worker state or registry");
+    }
+    mkdirSync(`${running.pidFile}.go`);
+  } catch (error) {
+    latestCtx?.ui.notify(`Withheld launch of ${running.name}: ${error}. The pane will time out.`, "error");
+  }
+}
+
 export default function subagentsExtension(pi: ExtensionAPI) {
   latestPi = pi;
   const director = isMainSession() ? registerDirector(pi, {
-    available: () => isRexAvailable() && !!latestCtx?.sessionManager.getSessionFile(),
+    available: () => isRexAvailable() && !!latestCtx?.sessionManager.getSessionFile() && !writeWarning,
+    live: () => [...runningSubagents.values()],
+    occupied: () => runningSubagents.size + reservedNames.size,
+    profile: (ticket, message) => {
+      const { agent, owner, resume } = ticket;
+      const entry = resolveNameInRegistry(persistArtifactDir!, owner);
+      if (!!entry !== resume) throw new Error(`${owner}: worker session changed`);
+      const definition = entry ? readSubagentLoadout(entry.sessionFile, agent) : discoverAgentDefinitions().find(d => d.name === agent);
+      if (!definition) throw new Error(`Unavailable worker profile: ${agent}`);
+      const paths = entry ? [entry.sessionFile, entry.runId] : resolveSubagentPaths({ agent, task: message }, definition as AgentDefinition);
+      return createHash("sha256").update(JSON.stringify([owner, agent, message, paths, definition, extConfig.toolExtensions, extConfig.childExtensions])).digest("hex");
+    },
+    launch: async (ticket, message, assignment): Promise<void> => {
+      const name = ticket.owner;
+      const result = ticket.resume
+        ? await messageTool.execute(assignment.runId, { name, message }, undefined, undefined, latestCtx!, assignment)
+        : await spawnTool.execute(assignment.runId, { name, agent: ticket.agent, task: message }, undefined, undefined, latestCtx!, assignment);
+      const details = result.details as { id?: string; error?: string };
+      if (details.id !== assignment.runId) throw new Error(details.error ?? "Worker did not launch");
+    },
     directory: ctx => getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId()),
     lookup: (dir, name) => {
       const entry = resolveNameInRegistry(dir, name);
@@ -3422,7 +3511,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   // + explicit -e). See launchSubagent().
 
   // ── subagent tool ──
-  pi.registerTool({
+  const spawnTool = {
       name: "subagent",
       label: "Subagent",
       description:
@@ -3443,7 +3532,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
       parameters: SubagentParams,
 
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext, scheduled?: Assignment) {
+        if (!scheduled && director?.approve(_toolCallId, "subagent", params)) {
+          return { content: [{ type: "text" as const, text: "Worker authorization checked" }], details: {} };
+        }
         // Prevent self-spawning (e.g. planner spawning another planner)
         const currentAgent = process.env.PI_SUBAGENT_AGENT;
         if (params.agent && currentAgent && params.agent === currentAgent) {
@@ -3540,7 +3632,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         if (reservedNames.has(reservedName) || [...runningSubagents.values()].some(r => r.name === reservedName)) {
           throw new Error(`Worker ${reservedName} is already running or starting`);
         }
-        const assignment = director?.claim(_toolCallId, reservedName);
+        const assignment = scheduled ?? director?.claim(reservedName);
         reservedNames.add(reservedName);
 
         // A failed subagent with this name still has its pane open: a fresh
@@ -3565,6 +3657,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         } finally {
           reservedNames.delete(reservedName);
+          director?.wake();
         }
 
         // Persist name → session so subagent_message({ name }) can resume this
@@ -3580,6 +3673,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           startedAt: running.startTime,
         });
 
+        commitWorker(running);
         // Fire-and-forget: watch in the background (separate AbortController —
         // the tool's signal completes when we return) and deliver the result.
         startWatching(pi, running);
@@ -3668,7 +3762,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const text = typeof first?.text === "string" ? first.text : "";
         return new Text(theme.fg("dim", text), 0, 0);
       },
-    });
+    } satisfies ToolDefinition<typeof SubagentParams>;
+  pi.registerTool(spawnTool);
 
   // ── ask_user_question tool (main session only) ──
   registerAskUserQuestion(pi);
@@ -3858,7 +3953,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     });
 
   // ── subagent_message tool ──
-  pi.registerTool({
+  const MessageParams = Type.Object({
+    name: Type.String({ description: "Exact display name of the subagent to steer or resume." }),
+    message: Type.String({ description: "The follow-up instruction for this worker." }),
+  });
+  const messageTool = {
       name: "subagent_message",
       label: "Message Subagent",
       description:
@@ -3875,16 +3974,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "Message a subagent by name: steers it if running, resumes it if finished (same name either way). " +
         "`name` and `message` are required. Steering returns immediately; resuming delivers its result later as a steer message. " +
         "Do not poll (not even with subagent_status) or fabricate results.",
-      parameters: Type.Object({
-        name: Type.String({
-          description:
-            "Exact display name of the subagent. Steers it if it is still running; resumes its session if it has finished.",
-        }),
-        message: Type.String({
-          description:
-            "The message to deliver: a follow-up instruction for a running subagent, or the next task for a resumed session.",
-        }),
-      }),
+      parameters: MessageParams,
 
       renderCall(args, theme) {
         const target = args.name ?? "(unknown)";
@@ -3926,7 +4016,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         return new Text(theme.fg("dim", text), 0, 0);
       },
 
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext, scheduled?: Assignment) {
+        if (!scheduled && director?.approve(_toolCallId, "subagent_message", params)) {
+          return { content: [{ type: "text" as const, text: "Resume authorization checked" }], details: {} };
+        }
         const requestedName = params.name?.trim();
         if (!requestedName) {
           const err = "Provide the subagent's `name` to steer (if running) or resume (if finished).";
@@ -3941,6 +4034,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // A name that matches a currently-running subagent always steers it.
         const runningMatch = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
         if (runningMatch) {
+          if (scheduled) throw new Error("Worker already active; refused scheduled resume");
           return handleSubagentSteer({ name: requestedName, message: params.message });
         }
 
@@ -3949,7 +4043,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const name = requestedName; // identity preservation: the resumed run reclaims its name
         const { autoExit, interactive } = resolveResumeLaunchBehavior();
         const startTime = Date.now();
-        const assignment = director?.claim(_toolCallId, name, true);
+        const assignment = scheduled ?? director?.claim(name, true);
         if (reservedNames.has(name)) throw new Error(`Worker ${name} is already starting`);
         const id = assignment?.runId ?? Math.random().toString(16).slice(2, 10);
 
@@ -3981,6 +4075,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // mutating the same .jsonl corrupts it. Steer it by name instead.
         for (const r of runningSubagents.values()) {
           if (resolve(r.sessionFile) === resolve(sessionPath)) {
+            if (scheduled) throw new Error("Transcript already active; refused scheduled resume");
             const err = `Subagent "${requestedName}" is still running as "${r.name}". Your message will steer it; resending as a steer.`;
             return handleSubagentSteer({ name: r.name, message: params.message });
           }
@@ -4069,6 +4164,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           argv: parts,
           exitCodeFile,
           pidFile,
+          gated: !!assignment,
         });
 
         // Hold the name across both awaits, so no other launch can write this transcript.
@@ -4086,6 +4182,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: msg }], details: { error: msg } };
         } finally {
           reservedNames.delete(name);
+          director?.wake();
         }
 
         // Register as a running subagent for widget tracking
@@ -4116,6 +4213,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // The new run owns the entry now; the previous outcome no longer applies.
         markNameResumed(parentArtifactDir, name, { runId: id, startedAt: startTime, sessionFile: sessionPath });
 
+        commitWorker(running);
         // Fire-and-forget watcher; the result is steered back when it ends.
         startWatching(pi, running);
 
@@ -4131,7 +4229,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           },
         };
       },
-    });
+    } satisfies ToolDefinition<typeof MessageParams>;
+  pi.registerTool(messageTool);
 
   // ── Rex view commands ──
 

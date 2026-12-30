@@ -10,6 +10,7 @@
  *
  * No Rex calls live here (see rex.ts).
  */
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -196,8 +197,13 @@ export function readExitCodeFile(path: string | undefined): number | null {
   }
 }
 
-/** Whether the launch script's process (recorded in its pid file) is still alive. */
-export function launchProcessAlive(pidFile: string | undefined): boolean | null {
+/**
+ * Whether the launch script's process (recorded in its pid file) is still
+ * alive; null when no PID was recorded. With `scriptFile`, a live PID whose
+ * command line is not that script was reused by another program and counts as
+ * dead. If `ps` can't tell, the process counts as alive.
+ */
+export function launchProcessAlive(pidFile: string | undefined, scriptFile?: string): boolean | null {
   if (!pidFile) return null;
   let pid: number;
   try {
@@ -208,9 +214,19 @@ export function launchProcessAlive(pidFile: string | undefined): boolean | null 
   if (!Number.isFinite(pid) || pid <= 0) return null;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (e: any) {
-    return e?.code === "EPERM";
+    if (e?.code !== "EPERM") return false;
+  }
+  if (!scriptFile) return true;
+  try {
+    const command = execFileSync("/bin/ps", ["-ww", "-o", "command=", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return !command.trim() || command.includes(scriptFile);
+  } catch {
+    return true;
   }
 }
 
@@ -219,14 +235,22 @@ export function launchProcessAlive(pidFile: string | undefined): boolean | null 
  *  - "watch":   its block still exists (running, or exited and kept open)
  *  - "finished": block gone but the script recorded an exit code
  *  - "lost":    block gone and no recorded exit
+ *
+ * With `holdUnproven` (director runs), "lost" needs proof that the process is
+ * gone: Rex keeps a pane closed by hand running for undo, and an unreachable
+ * Rex says nothing about it.
  */
 export function classifyReattach(params: {
   blockExists: boolean | null;
   exitCode: number | null;
   processAlive: boolean | null;
+  holdUnproven?: boolean;
 }): "watch" | "finished" | "lost" {
   if (params.blockExists) return params.exitCode !== null || params.processAlive !== false ? "watch" : "lost";
   if (params.blockExists === null && params.processAlive) return "watch";
   if (params.exitCode !== null) return "finished";
+  if (params.holdUnproven && (params.processAlive || (params.blockExists === null && params.processAlive === null))) {
+    return "watch";
+  }
   return "lost";
 }
