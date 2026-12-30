@@ -1,7 +1,8 @@
 /**
  * Pi extension loaded only into the parent of the director test. It appends
  * what the test can't see from outside to `probe.jsonl` in the project:
- * session starts, idle/busy changes, notifications and the exact active tools.
+ * session starts, idle/busy changes, notifications, confirmations and the exact
+ * active tools.
  *
  *   /probe-tools <label> [+tool] [-tool]   change the active tools, then record them
  *   /probe-offer <tool>                    offer a tool to the model for one run, after
@@ -22,6 +23,12 @@ export default function (pi: ExtensionAPI) {
     ui.notify = (message, type) => {
       record(cwd, { kind: "notify", message });
       notify(message, type);
+    };
+    // Dialogs are answered with real keys; this only records what was asked.
+    const confirm = ui.confirm.bind(ui);
+    ui.confirm = (title, message, opts) => {
+      record(cwd, { kind: "confirm", title, message });
+      return confirm(title, message, opts);
     };
     record(cwd, { kind: "start", reason: event.reason });
   });

@@ -5,7 +5,7 @@
  */
 import { it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildLaunchScript } from "../../../pi-extension/subagents/index.ts";
@@ -54,13 +54,22 @@ export class DirectorSession {
   readonly sessionId = `director${uniqueId()}`;
   env!: TestEnv;
   agentDir!: string;
+  /** The temporary directory everything lives in. The project, unless `nested`. */
+  root!: string;
   parent!: string;
   private failed = false;
 
-  /** `workerModel` adds fields, such as prices, to the scripted worker model. */
-  async start(workerModel: Record<string, unknown> = {}): Promise<void> {
+  /**
+   * `workerModel` adds fields, such as prices, to the scripted worker model.
+   * With `prepare`, the project is `<root>/repo`, so that siblings of the
+   * project are removed with it; `prepare` runs there before pi starts.
+   */
+  async start(workerModel: Record<string, unknown> = {}, prepare?: () => void): Promise<void> {
     this.env = createTestEnv("director");
-    this.agentDir = join(this.env.dir, "agent-dir");
+    this.root = realpathSync(this.env.dir);
+    this.env.dir = prepare ? join(this.root, "repo") : this.root;
+    mkdirSync(join(this.env.dir, ".pi", "agents"), { recursive: true });
+    this.agentDir = join(this.root, "agent-dir");
     mkdirSync(this.agentDir);
     const baseUrl = await this.provider.start();
     writeFileSync(
@@ -91,6 +100,7 @@ export class DirectorSession {
       ].join("\n"),
     );
 
+    prepare?.();
     await this.launchParent(["--session-id", this.sessionId]);
   }
 
@@ -142,7 +152,7 @@ export class DirectorSession {
   }
 
   async stop(): Promise<void> {
-    if (this.env) cleanupTestEnv(this.env);
+    if (this.env) cleanupTestEnv({ ...this.env, dir: this.root });
     await this.provider.stop();
   }
 
