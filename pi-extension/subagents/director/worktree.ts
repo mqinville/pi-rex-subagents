@@ -77,6 +77,7 @@ const CONFIG = [
   "core.fsmonitor=false",
   "core.untrackedCache=false",
   "core.ignoreStat=false",
+  "core.fileMode=true",
   "core.trustctime=true",
   "core.checkStat=default",
   "status.showUntrackedFiles=all",
@@ -84,6 +85,9 @@ const CONFIG = [
   "commit.gpgSign=false",
   "tag.gpgSign=false",
   "log.showSignature=false",
+  // Cleanup needs the workspace's HEAD log. Once it exists, the worker's Git keeps adding to it.
+  "core.logAllRefUpdates=true",
+  "advice.graftFileDeprecated=false",
   "gc.auto=0",
   "maintenance.auto=false",
   "worktree.useRelativePaths=false",
@@ -313,20 +317,36 @@ function requireLabel(value: string, what: string): void {
   }
 }
 
-/** Unlocks and removes, or locks again and throws. Git itself refuses if files changed. */
-function removeWorktree(parent: string, path: string, admin: string): void {
-  if (existsSync(join(admin, "locked"))) git(parent, "worktree", "unlock", path);
-  try {
-    git(parent, "worktree", "remove", path);
-  } catch (error) {
-    try {
-      git(parent, "worktree", "lock", "--reason", "pi: removal failed", path);
-    } catch {
-      // The removal error is the one that matters.
-    }
-    throw error;
+const lockReason = (id: string) => `pi workspace ${id}`;
+
+/** Whether our lock is in place. Throws if someone else's is. */
+function isLocked(w: Workspace): boolean {
+  const path = join(w.admin, "locked");
+  if (!lstatSync(path, { throwIfNoEntry: false })) return false;
+  if (readFileSync(path, "utf8").trim() !== lockReason(w.id)) {
+    throw new Error("Workspace was locked by someone else; unlock it first if it may be removed");
+  }
+  return true;
+}
+
+/** Commits dropped by an amend, reset or rebase exist only in the log that removal deletes. */
+function refuseOrphans(w: Workspace): void {
+  const seen = new Set(git(w.path, "rev-list", "--walk-reflogs", "HEAD", "--").split("\n").filter(Boolean));
+  if (!seen.size) throw new Error("Workspace has no HEAD log, so dropped commits cannot be ruled out");
+  const lost = git(
+    w.parent, "rev-list", "--no-walk=unsorted", ...seen, "--not", "HEAD", "--branches", "--tags", "--remotes", "--",
+  ).split("\n").filter(Boolean);
+  if (lost.length) {
+    throw new Error(
+      `Workspace history has ${lost.length} commit(s) that no branch or tag keeps, such as ${lost[0]}. ` +
+        "Put a branch or tag on them before removing it",
+    );
   }
 }
+
+/** Whether Git has any record of a worktree at `path`. */
+const isRegistered = (parent: string, path: string) =>
+  git(parent, "worktree", "list", "--porcelain", "-z").split("\0").includes(`worktree ${path}`);
 
 /**
  * Creates a workspace at the parent's committed HEAD. `parent` must be the root
@@ -361,13 +381,15 @@ export function createWorkspace(
   // mkdtemp makes it private (0700); Git accepts an existing empty directory.
   const path = realpathSync.native(mkdtempSync(join(dirname(root), `${basename(root)}.pi-`)));
   let admin: string | undefined;
+  let kept = true;
   try {
     if (path.startsWith(root.endsWith(sep) ? root : root + sep)) {
       throw new Error("Workspace would be inside its parent checkout");
     }
     const id = randomUUID();
     // Locked, so "git worktree prune" or a stray "remove" leaves it alone.
-    git(root, "worktree", "add", "--quiet", "--detach", "--lock", "--reason", `pi workspace ${id}`, path, base);
+    // No checkout yet: conditional includes can give the new worktree filters the parent does not have.
+    git(root, "worktree", "add", "--quiet", "--detach", "--no-checkout", "--lock", "--reason", lockReason(id), path, base);
     [, admin] = locate(path);
     const w: Workspace = {
       id, parent: root, path, base, common, session, task, owner, run, parentAdmin, admin,
@@ -378,19 +400,46 @@ export function createWorkspace(
     };
     writeFileSync(join(admin, MARKER), JSON.stringify(w, null, 2), { flag: "wx", mode: 0o600 });
     validateWorkspace(w);
+    // Runs in the workspace, so its own effective config is checked before any file is written.
+    git(path, "read-tree", "-m", "-u", base);
     // Line-ending rules or names that differ only by case can make a fresh checkout dirty.
     requireClean(path, true);
     return w;
   } catch (error) {
+    // Only an empty directory Git knows nothing about is certainly ours to delete.
     try {
-      if (admin) removeWorktree(root, path, admin);
-      else if (existsSync(path)) rmdirSync(path);
+      if (!admin && !isRegistered(root, path)) {
+        if (existsSync(path)) rmdirSync(path);
+        kept = false;
+      }
     } catch {
+      // Unclear what is there, so it stays.
+    }
+    if (kept) {
       const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`${reason}. An unused checkout was left at ${sanitize(path)}`, { cause: error });
+      throw new Error(`${reason}. The incomplete checkout was kept at ${sanitize(path)}`, { cause: error });
     }
     throw error;
   }
+}
+
+/** Which of a workspace's three parts still exist. All or none, unless a removal failed halfway. */
+function remains(w: Workspace): string[] {
+  const exists = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  return [
+    ...(exists(w.path) ? [`files at ${sanitize(w.path)}`] : []),
+    ...(exists(w.admin) ? [`Git metadata at ${sanitize(w.admin)}`] : []),
+    ...(isRegistered(w.parent, w.path) ? ["its worktree registration"] : []),
+  ];
+}
+
+function partlyRemoved(w: Workspace, left: string[], cause?: unknown): Error {
+  const reason = cause instanceof Error ? ` (${cause.message})` : "";
+  return new Error(
+    `Workspace ${w.id} is only partly there, probably after an incomplete removal${reason}. ` +
+      `Left: ${left.join(", ")}. Check and clean it up by hand`,
+    { cause },
+  );
 }
 
 /**
@@ -407,8 +456,9 @@ export function removeWorkspace(w: Workspace, head: string, integrated: string):
   }
   if (!isAncestor(w.parent, integrated, "HEAD")) throw new Error("The integrated commit is not in the parent's HEAD");
 
-  const gone = (path: string) => !lstatSync(path, { throwIfNoEntry: false });
-  if (gone(w.path) && gone(w.admin)) return;
+  const before = remains(w);
+  if (!before.length) return;
+  if (before.length < 3) throw partlyRemoved(w, before);
 
   validateWorkspace(w);
   if (git(w.path, "rev-parse", "--verify", "HEAD^{commit}") !== head) {
@@ -417,7 +467,26 @@ export function removeWorkspace(w: Workspace, head: string, integrated: string):
   if (git(w.path, "for-each-ref", "--count=1", "refs/worktree", "refs/bisect", "refs/rewritten")) {
     throw new Error("Workspace has private refs that would be lost");
   }
+  refuseOrphans(w);
+  const locked = isLocked(w);
   requireClean(w.path, true);
-  removeWorktree(w.parent, w.path, w.admin);
-  if (!gone(w.path) || !gone(w.admin)) throw new Error(`Workspace was only partly removed: ${sanitize(w.path)}`);
+  if (locked) git(w.parent, "worktree", "unlock", w.path);
+  try {
+    // Git itself refuses if files changed since, or if someone locked it again.
+    git(w.parent, "worktree", "remove", w.path);
+  } catch (error) {
+    // Git deletes its metadata even when it could not delete every file.
+    const left = remains(w);
+    if (!left.length) return;
+    const interrupted = error instanceof GitError && error.status === null;
+    if (left.length < 3 || interrupted) throw partlyRemoved(w, left, error);
+    try {
+      if (locked) git(w.parent, "worktree", "lock", "--reason", lockReason(w.id), w.path);
+    } catch {
+      // The removal error is the one that matters.
+    }
+    throw error;
+  }
+  const left = remains(w);
+  if (left.length) throw partlyRemoved(w, left);
 }

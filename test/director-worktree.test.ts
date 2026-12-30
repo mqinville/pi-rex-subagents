@@ -1,5 +1,6 @@
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
   statSync, symlinkSync, writeFileSync,
@@ -116,12 +117,41 @@ describe("creating a workspace", () => {
     assert.throws(() => create(), /submodules/);
   });
 
-  it("leaves nothing behind when Git cannot check out", () => {
-    const blob = git(parent, "rev-parse", "HEAD:a.txt");
-    rmSync(join(parent, ".git/objects", blob.slice(0, 2), blob.slice(2)), { force: true });
+  it("leaves nothing behind when Git cannot register it", () => {
+    writeFileSync(join(parent, ".git/worktrees"), "in the way");
     assert.throws(() => create(), GitError);
     assert.deepEqual(readdirSync(dir).sort(), ["home", "repo"]);
-    assert.equal(git(parent, "worktree", "list", "--porcelain").match(/^worktree /gm)?.length, 1);
+  });
+});
+
+describe("a creation that fails halfway", () => {
+  it("keeps the locked checkout once Git has registered it", () => {
+    // Committed with CRLF, then declared as text: every fresh checkout is dirty.
+    commit(parent, "crlf.txt", "a\r\n");
+    commit(parent, ".gitattributes", "*.txt text eol=lf\n");
+    assert.throws(() => create(), /uncommitted file.*kept at .*repo\.pi-/);
+    const path = join(dir, readdirSync(dir).find((name) => name.startsWith("repo.pi-"))!);
+    assert.equal(readFileSync(join(path, "a.txt"), "utf8"), "base\n");
+    assert.throws(() => git(parent, "worktree", "remove", path), /locked/);
+  });
+
+  it("never runs a filter that is only configured for linked worktrees", () => {
+    const ran = join(dir, "ran");
+    const evil = executable("evil", `touch '${ran}'; cat`);
+    writeFileSync(join(dir, "linked.config"), `[filter "x"]\n\tsmudge = "'${evil}'"\n\tclean = "'${evil}'"\n`);
+    git(parent, "config", "includeIf.gitdir:**/worktrees/**.path", join(dir, "linked.config"));
+    writeFileSync(join(parent, ".git/info/attributes"), "*.txt filter=x\n");
+    git(parent, "status"); // Nothing to see from the parent.
+
+    // The setup is real: plain Git does run it.
+    execFileSync("git", ["worktree", "add", "-q", "--detach", join(dir, "plain")], { cwd: parent, stdio: "ignore" });
+    assert.ok(existsSync(ran));
+    rmSync(ran);
+
+    assert.throws(() => create(), /runs a command \(filter\.x\..*kept at/);
+    assert.equal(existsSync(ran), false);
+    const path = join(dir, readdirSync(dir).find((name) => name.startsWith("repo.pi-"))!);
+    assert.deepEqual(readdirSync(path), [".git"]);
   });
 });
 
@@ -255,6 +285,14 @@ describe("requiring a clean checkout", () => {
     requireClean(parent, false);
   });
 
+  it("refuses mode changes that core.fileMode=false hides", () => {
+    git(parent, "config", "core.fileMode", "false");
+    chmodSync(join(parent, "a.txt"), 0o755);
+    assert.throws(() => requireClean(parent, false), /1 uncommitted/);
+    chmodSync(join(parent, "a.txt"), 0o644);
+    requireClean(parent, false);
+  });
+
   it("refuses an unfinished merge, even one without changes", () => {
     const w = create();
     commit(w.path, "a.txt", "worker\n");
@@ -312,5 +350,76 @@ describe("removing a workspace", () => {
     keeps(w, head, /private refs/);
     git(w.path, "update-ref", "-d", "refs/worktree/keep");
     removeWorkspace(w, head, head);
+  });
+
+  it("keeps commits that were amended or reset away until a ref holds them", () => {
+    // Even if the repository does not normally log refs.
+    git(parent, "config", "core.logAllRefUpdates", "false");
+    const w = create();
+    const plain = (...args: string[]) => execFileSync("git", args, { cwd: w.path, stdio: "ignore" });
+    writeFileSync(join(w.path, "a.txt"), "first\n");
+    plain("commit", "-qam", "first");
+    const first = git(w.path, "rev-parse", "HEAD");
+    plain("commit", "-q", "--amend", "-m", "amended");
+    const amended = git(w.path, "rev-parse", "HEAD");
+    plain("reset", "-q", "--hard", w.base);
+    const head = integrated(w);
+    keeps(w, head, /2 commit\(s\) that no branch or tag keeps/);
+    git(parent, "branch", "keep-first", first);
+    keeps(w, head, new RegExp(`1 commit.*${amended}`));
+    git(parent, "tag", "keep-amended", amended);
+    removeWorkspace(w, head, head);
+    assert.equal(existsSync(w.path), false);
+  });
+
+  it("keeps a workspace whose HEAD log was cleared", () => {
+    const w = create();
+    const head = integrated(w);
+    git(w.path, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "HEAD");
+    keeps(w, head, /no HEAD log/);
+  });
+
+  it("respects a lock that is not ours, and restores ours after a failure", () => {
+    const w = create();
+    const head = integrated(w);
+    const lock = join(w.admin, "locked");
+    const ours = readFileSync(lock, "utf8");
+    git(parent, "worktree", "unlock", w.path);
+    git(parent, "worktree", "lock", "--reason", "mine", w.path);
+    keeps(w, head, /locked by someone else/);
+    assert.equal(readFileSync(lock, "utf8").trim(), "mine");
+    git(parent, "worktree", "unlock", w.path);
+    git(parent, "worktree", "lock", w.path);
+    keeps(w, head, /locked by someone else/);
+
+    writeFileSync(lock, ours);
+    // Git refuses to remove worktrees that hold submodule repositories.
+    mkdirSync(join(w.admin, "modules"));
+    keeps(w, head, /submodules/);
+    assert.equal(readFileSync(lock, "utf8").trim(), ours.trim());
+  });
+
+  it("reports a removal that deleted Git's metadata but not every file", () => {
+    const w = create();
+    const head = integrated(w);
+    chmodSync(w.path, 0o500);
+    try {
+      assert.throws(() => removeWorkspace(w, head, head), /partly there.*\(git worktree failed: error: failed to delete.*Left: files at/);
+      assert.ok(existsSync(join(w.path, "a.txt")));
+      assert.equal(existsSync(w.admin), false);
+      assert.throws(() => removeWorkspace(w, head, head), /partly there.*Left: files at [^,]*\. Check/);
+    } finally {
+      chmodSync(w.path, 0o700);
+    }
+    rmSync(w.path, { recursive: true });
+    removeWorkspace(w, head, head);
+  });
+
+  it("reports metadata whose files are gone", () => {
+    const w = create();
+    const head = integrated(w);
+    rmSync(w.path, { recursive: true });
+    assert.throws(() => removeWorkspace(w, head, head), /partly there.*Left: Git metadata at .*registration/);
+    assert.ok(existsSync(w.admin));
   });
 });
