@@ -76,7 +76,7 @@ export function seedSubagentSessionFile(params: {
   };
   const contentLines =
     params.mode === "fork" ? getForkContentLines(params.parentSessionFile) : [];
-  const lines = [JSON.stringify(header), ...contentLines];
+  const lines = [JSON.stringify({ ...header, subagentSeedEntries: contentLines.length }), ...contentLines];
 
   mkdirSync(dirname(params.childSessionFile), { recursive: true });
   writeFileSync(params.childSessionFile, lines.join("\n") + "\n", "utf8");
@@ -724,21 +724,22 @@ export function mergeNewEntries(
 export interface SessionStats {
   model: string | null;
   toolCount: number;
-  /** Cumulative token usage across all assistant turns. */
+  /** Cumulative usage attributable to this worker, not its copied history. */
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
   /** Current context size: the last assistant turn's totalTokens. */
   contextTokens: number;
-  /** Cumulative cost in USD across all assistant turns. */
+  /** Known USD subtotal; absent pricing does not mean free. */
   cost: number;
+  unknownCost?: boolean;
 }
 
 /**
  * Parse a completed subagent session JSONL into aggregate stats for display:
  * model, tool-call count, cumulative token usage + cost, and current context
- * size. Cumulative usage fields are summed across every assistant turn; the
+ * size. Cumulative usage comes from the same meter as the budget gate; the
  * context size is taken from the last assistant turn's `totalTokens` (the live
  * context window occupancy). Returns null if the file can't be read.
  */
@@ -753,16 +754,17 @@ export function summarizeSessionStats(sessionFile: string): SessionStats | null 
 }
 
 /** The stats of `summarizeSessionStats`, from entries already read. */
-export function summarizeSessionEntries(entries: readonly SessionEntry[]): SessionStats {
+export function summarizeSessionEntries(entries: readonly SessionEntry[], totals = measureSessionUsage(entries)): SessionStats {
   const stats: SessionStats = {
     model: null,
     toolCount: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
+    inputTokens: totals.input,
+    outputTokens: totals.output,
+    cacheReadTokens: totals.cacheRead,
+    cacheWriteTokens: totals.cacheWrite,
     contextTokens: 0,
-    cost: 0,
+    cost: totals.cost,
+    unknownCost: totals.unknown,
   };
 
   for (const entry of entries) {
@@ -785,14 +787,8 @@ export function summarizeSessionEntries(entries: readonly SessionEntry[]): Sessi
     const usage = (msg as { usage?: Record<string, unknown> }).usage;
     if (usage && typeof usage === "object") {
       const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-      stats.inputTokens += num(usage.input);
-      stats.outputTokens += num(usage.output);
-      stats.cacheReadTokens += num(usage.cacheRead);
-      stats.cacheWriteTokens += num(usage.cacheWrite);
       const total = num(usage.totalTokens);
       if (total > 0) stats.contextTokens = total;
-      const cost = usage.cost;
-      if (cost && typeof cost === "object") stats.cost += num((cost as Record<string, unknown>).total);
     }
   }
 
@@ -816,8 +812,8 @@ export interface SessionUsage {
  * are the records pi counts in its own session totals.
  *
  * A forked session starts with a copy of its parent's history. That was paid
- * for by the parent and is left out: the header is stamped when the fork is
- * seeded, so everything copied is at least as old as the header.
+ * for by the parent. Use the explicit seed length, falling back to the header
+ * timestamp only for legacy sessions.
  *
  * Pi records an unpriced model as a zero cost, the same as a free one. Tokens
  * at zero cost are therefore unknown, unless the provider itself billed zero.
@@ -825,7 +821,10 @@ export interface SessionUsage {
 export function measureSessionUsage(entries: readonly SessionEntry[]): SessionUsage {
   const total: SessionUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, unknown: false };
   const header = entries.find((entry) => entry.type === "session");
-  const seededAt = typeof header?.parentSession === "string" ? Date.parse(String(header.timestamp)) : NaN;
+  const seed = header?.subagentSeedEntries;
+  const seededAt = typeof header?.parentSession === "string" && seed === undefined ? Date.parse(String(header.timestamp)) : NaN;
+  const skip = typeof seed === "number" && Number.isSafeInteger(seed) && seed >= 0 && seed < entries.length ? seed : 0;
+  if (seed !== undefined && seed !== skip) total.unknown = true;
 
   const amount = (value: unknown): number => {
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
@@ -833,8 +832,9 @@ export function measureSessionUsage(entries: readonly SessionEntry[]): SessionUs
     return 0;
   };
 
-  for (const entry of entries) {
-    if (Date.parse(String(entry.timestamp)) <= seededAt) continue;
+  for (const [index, entry] of entries.entries()) {
+    if (index <= skip && skip > 0) continue;
+    if (Number.isFinite(seededAt) && Date.parse(String(entry.timestamp)) <= seededAt) continue;
 
     let raw: unknown;
     let required = false; // model work certainly happened, so usage must be there

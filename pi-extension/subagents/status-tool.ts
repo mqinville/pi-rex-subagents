@@ -184,10 +184,11 @@ export function readSessionInfo(sessionFile: string | null | undefined): Session
   if (!sessionFile) return { entries: null, stats: null, usage: null, missing: true, partialLastLine: false, badLines: 0 };
   const read = readSessionEntriesTolerant(sessionFile);
   if (read.missing) return { entries: null, stats: null, usage: null, missing: true, partialLastLine: false, badLines: 0 };
+  const usage = measureSessionUsage(read.entries);
   return {
     entries: read.entries,
-    stats: summarizeSessionEntries(read.entries),
-    usage: measureSessionUsage(read.entries),
+    stats: summarizeSessionEntries(read.entries, usage),
+    usage,
     missing: false,
     partialLastLine: read.partialLastLine,
     badLines: read.badLines,
