@@ -5,14 +5,18 @@
  * at most it adds an unreferenced merge commit to the object database. What
  * the user approves is that plan. `integrate` hands it to a separate process
  * that can do nothing else: it recomputes the plan, refuses any difference and
- * then fast-forwards the parent branch. No shell and no model are involved.
+ * then fast-forwards the parent branch. While it updates the files it holds
+ * Git's own locks on HEAD and the branch, so neither can be switched or moved
+ * under it. No shell and no model are involved.
  *
  * Nothing is ever rolled back. After a failure or a crash, `integrated` says
  * whether the parent is exactly at the planned result.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { closeSync, lstatSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { checkParent, git, GitError, requireClean, validateWorkspace, type Workspace } from "./worktree.ts";
 
 export interface Plan {
@@ -32,12 +36,22 @@ export interface Plan {
   tree: string;
 }
 
+const LOCK = "pi-integration.lock";
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const GITLINK = "160000";
 const PLAN_KEYS = ["head", "parent", "branch", "target", "tree"] as const;
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const isAncestor = (cwd: string, a: string, b: string) => git(cwd, "rev-list", "--max-count=1", a, "--not", b) === "";
 const printable = (path: string) => path.replace(/\p{C}/gu, "?");
+
+/** `merge-tree --write-tree` is the newest thing used here. */
+function requireGit(cwd: string): void {
+  const version = git(cwd, "version");
+  const [, major, minor] = /(\d+)\.(\d+)/.exec(version) ?? [];
+  if (!major || Number(major) < 2 || (major === "2" && Number(minor) < 38)) {
+    throw new Error(`Integration needs Git 2.38 or later, not "${version}".`);
+  }
+}
 
 /** The target when no merge commit is needed. */
 function directTarget(cwd: string, parent: string, head: string): string | undefined {
@@ -125,6 +139,7 @@ function requireNoCollisions(cwd: string, from: string, to: string): void {
 /** Everything about the plan except how `target` is made. */
 function inspect(w: Workspace, head: string): Omit<Plan, "target"> {
   if (!OID.test(head)) throw new Error("The reviewed commit must be a full commit ID.");
+  requireGit(w.parent);
   validateWorkspace(w);
   requireClean(w.path, false);
   if (git(w.path, "rev-parse", "--verify", "HEAD^{commit}") !== head) {
@@ -182,43 +197,138 @@ function revalidate(w: Workspace, plan: Plan): void {
   if (!isPlannedTarget(w, plan)) throw new Error("The approved commit is not the planned result.");
 }
 
-function fastForward(w: Workspace, plan: Plan): void {
-  const name = plan.branch.slice("refs/heads/".length);
-  // The user's options for this branch (--no-ff, --squash, a strategy) would change the approved
-  // result. Clearing them with -c is impossible for a name with "=", where -c would end the key.
-  if (name.includes("=")) throw new Error(`Cannot integrate into a branch with "=" in its name (${name}).`);
-  const args = ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", "--no-stat", plan.target];
+interface Lock {
+  path: string;
+  /** What the file says while it is ours. */
+  content: string;
+  /** Leave the file: something may still be running. */
+  keep: boolean;
+}
+
+/** Locks this process holds, by path. */
+const locks = new Map<string, Lock>();
+
+function requireLock(lock: Pick<Lock, "path" | "content">): void {
+  let content: string | undefined;
   try {
-    git(w.parent, "-c", `branch.${name}.mergeOptions=`, ...args);
+    content = readFileSync(lock.path, "utf8");
+  } catch {}
+  if (content !== lock.content) throw new Error("The integration lock was removed or taken over.");
+}
+
+/**
+ * Runs `fn` while no other integration can run in this repository. `fn` must be
+ * synchronous and may call `integrate`. If Pi dies meanwhile, the lock stays
+ * until someone has looked at the parent and deletes it.
+ */
+export function withIntegrationLock<T>(w: Workspace, fn: () => T): T {
+  // Vouches for the directory that gets the lock.
+  checkParent(w);
+  const path = join(w.common, LOCK);
+  if (locks.has(path)) return fn();
+  let fd: number;
+  try {
+    fd = openSync(path, "wx", 0o600);
   } catch (error) {
-    throw new Error(`Git did not complete the fast-forward. Inspect the parent before retrying. ${message(error)}`);
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    throw new Error(`Another integration is running in this repository. If none is, inspect the parent and delete ${path}.`);
+  }
+  const lock: Lock = { path, content: `${randomUUID()} process ${process.pid}\n`, keep: false };
+  try {
+    writeSync(fd, lock.content);
+  } catch (error) {
+    unlinkSync(path);
+    throw error;
+  } finally {
+    closeSync(fd);
+  }
+  locks.set(path, lock);
+  try {
+    const result = fn();
+    if (result instanceof Promise) throw new Error("Work under the integration lock must be synchronous.");
+    return result;
+  } finally {
+    locks.delete(path);
+    // The outcome is already decided. A lock that stays behind stops the next integration.
+    try {
+      if (!lock.keep) {
+        requireLock(lock);
+        unlinkSync(path);
+      }
+    } catch {}
+  }
+}
+
+/**
+ * Moves the branch and the files together. The ref transaction is prepared
+ * first, which locks HEAD and the branch and checks the old commit. Only then
+ * are the files updated and the transaction committed. Git drops a prepared
+ * transaction when its input ends, so if this process dies the branch stays.
+ */
+async function fastForward(w: Workspace, plan: Plan, lock: Pick<Lock, "path" | "content">): Promise<void> {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  const child = spawn(
+    "git",
+    ["-c", "core.hooksPath=/dev/null", "update-ref", "-m", `pi: integrate ${w.task}`, "--stdin"],
+    { cwd: w.parent, env: { ...env, LC_ALL: "C" }, stdio: "pipe" },
+  );
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (text: string) => (stderr += text));
+  // A dead child also shows up as a missing answer, which is what gets reported.
+  child.stdin.on("error", () => {});
+  child.on("error", (error) => (stderr += error.message));
+  const closed = new Promise<void>((done) => child.once("close", () => done()));
+  const answers = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const send = async (command: string, before = "") => {
+    child.stdin.write(`${before}${command}\n`);
+    const { value } = await answers.next();
+    if (value === `${command}: ok`) return;
+    child.stdin.end();
+    await closed;
+    throw new Error(`Git could not ${command} the branch update: ${printable(stderr.trim()) || "no answer"}`);
+  };
+
+  let updating = false;
+  try {
+    await send("start");
+    // Through HEAD, because Git then locks HEAD as well as the branch it points to.
+    await send("prepare", `update HEAD ${plan.target} ${plan.parent}\n`);
+
+    // Nobody can switch or commit from here on. Check what could have changed just before.
+    if (git(w.parent, "symbolic-ref", "--quiet", "HEAD") !== plan.branch) {
+      throw new Error("The parent switched to another branch.");
+    }
+    if (git(w.parent, "rev-parse", "--verify", "HEAD^{commit}") !== plan.parent) throw new Error("The parent branch moved.");
+    if (git(w.parent, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")) {
+      throw new Error("The parent has uncommitted changes.");
+    }
+    // read-tree protects changed and untracked files, but overwrites ignored ones. So this comes last.
+    requireNoCollisions(w.parent, plan.parent, plan.tree);
+    requireLock(lock);
+    updating = true;
+    git(w.parent, "read-tree", "-m", "-u", plan.parent, plan.target);
+    await send("commit");
+  } catch (error) {
+    const note = updating ? " The parent's files may already be updated although the branch is not. Inspect it by hand." : "";
+    throw new Error(message(error) + note);
+  } finally {
+    child.stdin.end();
+    await closed;
   }
 }
 
 /** Runs in the dedicated process only. Reads one approved plan from stdin and applies it. */
-export function runIntegrationWorker(): void {
-  const { workspace: w, plan } = JSON.parse(readFileSync(0, "utf8")) as { workspace: Workspace; plan: unknown };
+export async function runIntegrationWorker(): Promise<void> {
+  const { workspace: w, plan, lock } = JSON.parse(readFileSync(0, "utf8")) as {
+    workspace: Workspace;
+    plan: unknown;
+    lock: Pick<Lock, "path" | "content">;
+  };
   requirePlan(plan);
-  // Also vouches for the directory that gets the lock.
-  validateWorkspace(w);
-
-  const lock = join(w.common, "pi-integration.lock");
-  let fd: number;
-  try {
-    fd = openSync(lock, "wx");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    throw new Error(`Another integration is running in this repository. If none is, delete ${lock}.`);
-  }
-  try {
-    writeSync(fd, `${process.pid}\n`);
-    revalidate(w, plan);
-    if (plan.target !== plan.parent) fastForward(w, plan);
-    if (!integrated(w, plan)) throw new Error("Git finished, but the parent is not cleanly at the approved commit. Inspect it by hand.");
-  } finally {
-    closeSync(fd);
-    unlinkSync(lock);
-  }
+  requireLock(lock);
+  revalidate(w, plan);
+  if (plan.target !== plan.parent) await fastForward(w, plan, lock);
+  if (!integrated(w, plan)) throw new Error("Git finished, but the parent is not cleanly at the approved commit. Inspect it by hand.");
 }
 
 /**
@@ -237,30 +347,43 @@ registerHooks({
   },
 });
 try {
-  (await import(process.argv[1])).runIntegrationWorker();
+  await (await import(process.argv[1])).runIntegrationWorker();
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
 }
 `;
 
-/** Applies a plan the user approved. Throws unless the parent ended up exactly at the planned commit. */
-export function integrate(w: Workspace, plan: Plan): void {
+/**
+ * Applies a plan the user approved. Throws unless the parent ended up exactly at
+ * the planned commit. `beforeStart` runs under the integration lock before
+ * anything changes, to record the approval; if it throws, nothing is started.
+ */
+export function integrate(w: Workspace, plan: Plan, beforeStart?: () => void): void {
   requirePlan(plan);
-  const env = { ...process.env };
-  // Would load other code into the worker.
-  delete env.NODE_OPTIONS;
-  const result = spawnSync(process.execPath, ["--no-warnings", "--input-type=module", "--eval", BOOT, import.meta.url], {
-    cwd: w.parent,
-    env,
-    input: JSON.stringify({ workspace: w, plan }),
-    encoding: "utf8",
-    windowsHide: true,
+  withIntegrationLock(w, () => {
+    beforeStart?.();
+    const lock = locks.get(join(w.common, LOCK))!;
+    const env = { ...process.env };
+    // Would load other code into the worker.
+    delete env.NODE_OPTIONS;
+    const result = spawnSync(process.execPath, ["--no-warnings", "--input-type=module", "--eval", BOOT, import.meta.url], {
+      cwd: w.parent,
+      env,
+      input: JSON.stringify({ workspace: w, plan, lock: { path: lock.path, content: lock.content } }),
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (result.signal) {
+      // Its Git may have outlived it.
+      lock.keep = true;
+      throw new Error(`The integration worker was killed (${result.signal}). Inspect the parent, then delete ${lock.path}.`);
+    }
+    if (result.error) throw new Error(`The integration worker failed: ${result.error.message}`);
+    if (result.status !== 0) {
+      throw new Error(result.stderr.trim() || `The integration worker stopped early (exit ${result.status}).`);
+    }
   });
-  if (result.error) throw new Error(`The integration worker failed: ${result.error.message}`);
-  if (result.status !== 0) {
-    throw new Error(result.stderr.trim() || `The integration worker stopped early (${result.signal ?? `exit ${result.status}`}).`);
-  }
 }
 
 /**

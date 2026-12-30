@@ -18,7 +18,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { integrate, integrated, planIntegration, type Plan } from "../pi-extension/subagents/director/integration.ts";
+import {
+  integrate,
+  integrated,
+  planIntegration,
+  withIntegrationLock,
+  type Plan,
+} from "../pi-extension/subagents/director/integration.ts";
 import { createWorkspace, type Workspace } from "../pi-extension/subagents/director/worktree.ts";
 
 let root: string;
@@ -46,6 +52,27 @@ function refuses(call: () => unknown, reason: RegExp) {
   const before = [head(parent), sh(parent, "status", "--porcelain")];
   assert.throws(call, reason);
   assert.deepEqual([head(parent), sh(parent, "status", "--porcelain")], before);
+}
+
+const lockFile = () => join(w.common, "pi-integration.lock");
+
+/** Runs `call` with a git that first runs `script` whenever `command` is used. $GIT is the real one. */
+function withGit(command: string, script: string, call: () => void) {
+  const bin = join(root, "bin");
+  const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, "git"),
+    `#!/bin/sh\nGIT='${real}'\ncase " $* " in *" ${command} "*)\n${script}\n;; esac\nexec "$GIT" "$@"\n`,
+    { mode: 0o755 },
+  );
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    call();
+  } finally {
+    process.env.PATH = path;
+  }
 }
 
 beforeEach(() => {
@@ -208,7 +235,7 @@ describe("integration", () => {
 
   it("runs no hooks and stops at a lock left by another integration", () => {
     const plan = planIntegration(w, commit(w.path, { "a.txt": "worker\n" }));
-    const lock = join(w.common, "pi-integration.lock");
+    const lock = lockFile();
     writeFileSync(lock, "1\n");
     refuses(() => integrate(w, plan), /Another integration is running/);
     assert.equal(existsSync(lock), true);
@@ -218,6 +245,98 @@ describe("integration", () => {
     }
     integrate(w, plan);
     assert.equal(existsSync(join(root, "ran")), false);
+  });
+
+  it("moves nothing when the parent switches branch just before the update", () => {
+    const plan = planIntegration(w, commit(w.path, { "a.txt": "worker\n" }));
+    sh(parent, "branch", "other");
+    withGit("update-ref", '"$GIT" symbolic-ref HEAD refs/heads/other', () =>
+      refuses(() => integrate(w, plan), /switched to another branch\.$/),
+    );
+    assert.equal(sh(parent, "symbolic-ref", "HEAD"), "refs/heads/other");
+    assert.deepEqual([sh(parent, "rev-parse", "main"), sh(parent, "rev-parse", "other")], [plan.parent, plan.parent]);
+    assert.equal(read("a.txt"), "a\n");
+    assert.equal(existsSync(join(parent, ".git/HEAD.lock")), false);
+    assert.equal(existsSync(lockFile()), false);
+  });
+
+  it("moves nothing when the parent commits or edits just before the update", () => {
+    const plan = planIntegration(w, commit(w.path, { "a.txt": "worker\n", "keep.log": "worker\n" }));
+    withGit("update-ref", "echo edited > b.txt", () =>
+      assert.throws(() => integrate(w, plan), /has uncommitted changes\.$/),
+    );
+    sh(parent, "checkout", "-q", "b.txt");
+    withGit("update-ref", "echo precious > keep.log", () =>
+      refuses(() => integrate(w, plan), /keep\.log in the parent is not tracked/),
+    );
+    assert.equal(read("keep.log"), "precious\n");
+    rmSync(join(parent, "keep.log"));
+    withGit("update-ref", '"$GIT" commit -q --allow-empty -m mine', () =>
+      assert.throws(() => integrate(w, plan), /could not prepare the branch update/),
+    );
+    assert.equal(sh(parent, "rev-parse", "HEAD^"), plan.parent);
+    assert.equal(read("a.txt"), "a\n");
+  });
+
+  it("blocks switching and committing while the files are updated", () => {
+    const plan = planIntegration(w, commit(w.path, { "a.txt": "worker\n" }));
+    const log = join(root, "log");
+    const attempt = (args: string) => `"$GIT" ${args} 2>/dev/null; echo $? >> '${log}'`;
+    withGit("read-tree", [attempt("checkout -q -b evil"), attempt("commit -q --allow-empty -m evil")].join("\n"), () =>
+      integrate(w, plan),
+    );
+    assert.doesNotMatch(readFileSync(log, "utf8"), /^0$/m);
+    assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 2);
+    assert.equal(integrated(w, plan), true);
+  });
+
+  it("keeps the branch and the lock when the worker is killed", () => {
+    const plan = planIntegration(w, commit(w.path, { "a.txt": "worker\n" }));
+    withGit("read-tree", "kill -9 $PPID; exit 1", () => assert.throws(() => integrate(w, plan), /was killed \(SIGKILL\)/));
+    assert.equal(head(parent), plan.parent);
+    assert.equal(integrated(w, plan), false);
+    assert.throws(() => integrate(w, plan), /Another integration is running/);
+    rmSync(lockFile());
+    integrate(w, plan);
+  });
+
+  it("warns that the files may have moved when updating them fails", () => {
+    const plan = planIntegration(w, commit(w.path, { "a.txt": "worker\n" }));
+    withGit("read-tree", "exit 1", () => refuses(() => integrate(w, plan), /may already be updated/));
+    assert.equal(integrated(w, plan), false);
+  });
+
+  it("refuses a Git that is too old or cannot hold a ref transaction", () => {
+    const reviewed = commit(w.path, { "a.txt": "worker\n" });
+    const plan = planIntegration(w, reviewed);
+    withGit("version", "echo git version 2.37.9; exit 0", () => {
+      refuses(() => planIntegration(w, reviewed), /needs Git 2\.38 or later/);
+      refuses(() => integrate(w, plan), /needs Git 2\.38 or later/);
+    });
+    withGit("update-ref", "echo 'fatal: unknown command: start' >&2; exit 128", () =>
+      refuses(() => integrate(w, plan), /could not start the branch update: fatal: unknown command: start$/),
+    );
+    assert.equal(read("a.txt"), "a\n");
+  });
+
+  it("holds one lock from approval to result", () => {
+    const plan = planIntegration(w, commit(w.path, { "a.txt": "worker\n" }));
+    refuses(() => integrate(w, plan, () => assert.fail("board not saved")), /board not saved/);
+    assert.equal(existsSync(lockFile()), false);
+    // The worker must not touch anything once the lock is not the one it was given.
+    refuses(() => integrate(w, plan, () => writeFileSync(lockFile(), "someone else")), /removed or taken over/);
+    assert.equal(readFileSync(lockFile(), "utf8"), "someone else");
+    rmSync(lockFile());
+
+    const steps: unknown[] = [];
+    const result = withIntegrationLock(w, () => {
+      integrate(w, plan, () => steps.push(existsSync(lockFile()), head(parent) === plan.parent));
+      steps.push(existsSync(lockFile()));
+      return integrated(w, plan);
+    });
+    assert.deepEqual([result, ...steps], [true, true, true, true]);
+    assert.equal(existsSync(lockFile()), false);
+    assert.throws(() => withIntegrationLock(w, async () => {}), /must be synchronous/);
   });
 
   it("recovers only an exact, clean result, without the worker's checkout", () => {
