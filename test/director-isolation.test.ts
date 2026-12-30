@@ -128,6 +128,42 @@ test("a lost approval at the original endpoint expires, and an altered head cann
   await assert.rejects(workspaceCommand(board, "s", `cleanup ${id}`, () => {}, assert.fail), /Unintegrated/);
 });
 
+test("dirty corrections reuse the checkout; outdated dependencies require a fresh isolated owner", t => {
+  const { board, init, add, parent, commit } = fixture(t);
+  init();
+  const shared = add(false);
+  board.take(shared.id, "first");
+  board.finish("first", "completed", "ok");
+  board.verify(shared.id, "first", "check", true);
+  const job = add(true, [shared.id]);
+  board.take(job.id, "second");
+  const original = checkout(board, "s", job.id, "second", false);
+  writeFileSync(join(original.path, "work"), "pending");
+  board.finish("second", "completed", "needs commit");
+  const retry = { ...job, resume: true, reason: "commit changes" };
+  board.enqueue(retry);
+  board.take(job.id, "third");
+  assert.deepEqual(checkout(board, "s", job.id, "third", true), original);
+  board.permit(job.id, "third", original);
+  assert.throws(() => board.permit(job.id, "second", original), /changed/);
+  board.finish("third", "completed", "ok");
+  board.reopen(shared.id, "new prerequisite");
+  board.start(shared.id, shared.owner, shared.agent, "fourth", "fix");
+  const advanced = commit(parent, "updated prerequisite");
+  board.finish("fourth", "completed", "ok");
+  board.verify(shared.id, "fourth", "tested", true);
+  board.enqueue(retry);
+  assert.match(board.blocked(job.id)!, /fresh isolated/);
+  board.cancel(job.id);
+  assert.throws(() => board.enqueue({ ...retry, isolated: false }), /workspace|shared/);
+  board.enqueue({ ...job, replaceMissing: true, owner: "replacement", reason: "new base" });
+  board.take(job.id, "fifth");
+  const replacement = checkout(board, "s", job.id, "fifth", false);
+  assert.equal(replacement.base, advanced);
+  assert.notEqual(replacement.id, original.id);
+  assert.ok(readdirSync(original.path).includes("work"));
+});
+
 test("shared prerequisites need a clean commit for isolated work but not for shared work", t => {
   const { board, parent, init, add } = fixture(t);
   init();

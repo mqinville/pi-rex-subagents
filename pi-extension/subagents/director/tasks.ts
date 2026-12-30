@@ -354,24 +354,34 @@ function blockerOf(state: BoardState, task: Task, launch?: Partial<Ticket>): str
   }
   // Verification is logical; availability is physical. Recheck at take(), not
   // only at enqueue, including ancestors hidden behind shared intermediates.
+  const reused = launch?.isolated && !launch.replaceMissing && latest(task)?.workspace;
+  return prerequisiteBlocker(state, task, !!launch?.isolated, reused || undefined);
+}
+
+function prerequisites(state: BoardState, task: Task) {
   const deps = new Set(task.depends);
-  const previous = latest(task);
-  const reused = launch?.isolated && !launch.replaceMissing && previous?.workspace;
-  for (const id of deps) {
-    const dep = find(state, id);
-    for (const ancestor of dep.depends) deps.add(ancestor);
-    const a = latest(dep)!;
-    if (!a.isolated && !launch?.isolated) continue;
+  for (const id of deps) for (const ancestor of find(state, id).depends) deps.add(ancestor);
+  return Array.from(deps, id => find(state, id));
+}
+
+function prerequisiteBlocker(state: BoardState, task: Task, isolated: boolean, reused?: Workspace) {
+  for (const dep of prerequisites(state, task)) {
+    const id = dep.id;
+    const a = latest(dep);
+    if (!a || !available(dep)) return `${id} is not available`;
+    if (!a.isolated && !isolated) continue;
     const revision = a.integrated ?? a.checkpoint;
     if (!revision) return `${id} needs verification with checkpoint:true at a clean shared HEAD before isolated use`;
     try {
       if (a.workspace) checkParent(a.workspace);
       if (reused) validateWorkspace(reused);
       const cwd = reused ? reused.path : state.workspace!;
-      requireClean(cwd, false);
+      // Corrections must be able to fix their own uncommitted work. A new
+      // checkout gets a clean tree from HEAD, not the parent's pending edits.
+      if (!isolated) requireClean(cwd, false);
       git(cwd, "merge-base", "--is-ancestor", revision, "HEAD");
     } catch {
-      return `${task.id} requires a clean checkout containing ${id} at ${revision}; inspect the checkout or assign a fresh isolated task`;
+      return `${task.id} requires a ${isolated ? "" : "clean "}checkout containing ${id} at ${revision}; inspect the checkout or assign a fresh isolated worker`;
     }
   }
 }
@@ -684,6 +694,21 @@ export class Board {
   overlaps(id: string, paths: string[]) {
     return this.state.tasks.filter(t => t.id !== id && latest(t) &&
       t.files.some(f => paths.some(path => overlaps(f, path)))).map(t => t.id);
+  }
+
+  needsParentRoot(id: string) {
+    return prerequisites(this.state, find(this.state, id)).some(dep => latest(dep)?.isolated);
+  }
+
+  /** Recheck the actual checkout after Rex allocation, not merely the proposed base. */
+  permit(id: string, run: string, workspace?: Workspace) {
+    const task = find(this.state, id);
+    const a = latest(task);
+    if (this.read() !== this.saved || a?.status !== "running" || a.runId !== run ||
+        !!a.isolated !== !!workspace || !isDeepStrictEqual(a.workspace, workspace)) throw new Error("Assignment changed before launch");
+    if (workspace) validateWorkspace(workspace);
+    const reason = prerequisiteBlocker(this.state, task, !!a.isolated, workspace);
+    if (reason) throw new Error(reason);
   }
 
   get uncertain() {

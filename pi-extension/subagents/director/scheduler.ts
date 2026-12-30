@@ -9,7 +9,7 @@ export class ContextChanged extends Error {}
 
 export interface Workers {
   available(): boolean;
-  lookup(dir: string, name: string): { agent?: string | null; runId?: string; resumable: boolean } | undefined;
+  lookup(dir: string, name: string): { agent?: string | null; runId?: string; resumable: boolean; cwd?: string | null } | undefined;
   busy(name: string): boolean;
   live(): { name: string; sessionFile: string; cli?: string }[];
   occupied(): number;

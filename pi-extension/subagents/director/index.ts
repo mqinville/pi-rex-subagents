@@ -145,6 +145,7 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
         workers.profile(ticket, message) !== ticket.profile) throw new Error("Assignment changed during authorization");
     pending.commit();
     if (ticket.isolated) assignment.workspace = checkout(board!, parentId, ticket.id, assignment.runId, ticket.resume);
+    else if (board!.needsParentRoot(ticket.id)) assignment.requireRoot = true;
     return assignment;
   }
 
@@ -183,7 +184,18 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
           case "create": return respond(tasks.create({ ...p, title: required(p.title, "title"), checks: p.checks ?? [] }));
           case "update": tasks.update(id!, p); break;
           case "reopen": tasks.reopen(id!, required(p.text, "reason")); break;
-          case "verify": tasks.verify(id!, required(p.runId, "runId"), required(p.text, "evidence"), p.checkpoint); break;
+          case "verify": {
+            const attempt = tasks.attempt(id!);
+            if (p.checkpoint && attempt && !attempt.isolated) {
+              const original = workers.lookup(dir, attempt.owner);
+              if (!original?.cwd || original.cwd !== tasks.workspace || original.runId !== attempt.runId) {
+                throw new Error("Shared prerequisites must have run at the parent checkout root");
+              }
+            }
+            tasks.verify(id!, required(p.runId, "runId"), required(p.text, "evidence"), p.checkpoint);
+            if (attempt?.isolated) return respond(`${tasks.summary()}\nAwaiting user approval: /heswiredin integrate ${id} ${attempt.reviewed}`);
+            break;
+          }
           case "cancel": tasks.cancel(id!); break;
           case "prioritize": tasks.prioritize(id!); break;
           case "assign": case "queue": case "correct": {
@@ -199,10 +211,11 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
             const original = previous && workers.lookup(dir, previous.owner);
             const resumable = !previous?.cleaned && !!original?.resumable && original.runId === lastRun && original.agent === previous?.agent;
             if (existing && (!correction || !resumable)) throw new Error(`${owner} belongs to a different or unavailable session. Assign a new name with a reason.`);
-            if (previous && !correction && resumable) throw new Error("Use correct on the original worker");
+            const fresh = previous?.isolated && p.isolated && !correction && owner !== previous.owner;
+            if (previous && !correction && resumable && !fresh) throw new Error("Use correct on the original worker, or for isolated recovery assign a fresh isolated owner with text explaining why");
             if (correction && lastRun && !resumable) throw new Error("Original worker unavailable: use assign with a new owner and text explaining why");
             const reason = correction ?? (previous ? required(p.text, "reassignment reason") : undefined);
-            const ticket: Ticket = { id: id!, authorization: randomUUID(), owner, agent, reason, replaceMissing: !!previous && !resumable && !correction, resume: !!existing, profile: "" };
+            const ticket: Ticket = { id: id!, authorization: randomUUID(), owner, agent, reason, replaceMissing: !!fresh || (!!previous && !resumable && !correction), resume: !!existing, profile: "" };
             if (correction && p.isolated !== undefined && p.isolated !== !!previous?.isolated) throw new Error("Corrections inherit isolation");
             if (correction ? previous?.isolated : p.isolated) ticket.isolated = true;
             const blocker = tasks.blocked(id!, ticket);
@@ -236,7 +249,7 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
   function notify(r: Receipt, triggerTurn: boolean) {
     const preview = r.summary.length > 4000 ? `${r.summary.slice(0, 4000)}… (truncated; see ${r.sessionFile})` : r.summary;
     const label = r.taskId ? `${r.taskId} · ` : "";
-    const next = r.taskId ? " Inspect evidence with director_task show before verifying or correcting." : "";
+    const next = r.taskId ? ` Inspect evidence with director_task show${r.workspace ? " and review (Git diff)" : ""} before verifying or correcting.` : "";
     pi.sendMessage({
       customType: "subagent_result", display: true,
       content: `${label}${r.name} · ${r.status} · run ${r.runId}.${next}\n${preview}`,
@@ -281,6 +294,9 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
 
   return {
     claim, scheduled, wake, active: mode.active, notify,
+    permit(assignment: Assignment) {
+      if (assignment.taskId) board!.permit(assignment.taskId, assignment.runId, assignment.workspace);
+    },
     settle(result: Receipt) {
       inbox!.save(result);
       outstanding = true;

@@ -1,9 +1,8 @@
 /** User-owned workspace actions. No path, ref or Git command comes from the model. */
-import { existsSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { realpathSync } from "node:fs";
 import { inspect } from "./evidence.ts";
-import { integrate, integrated, planIntegration, type Plan } from "./integration.ts";
-import { checkParent, createWorkspace, git, removeWorkspace, requireClean, validateWorkspace, type Workspace } from "./worktree.ts";
+import { integrate, integrated, planIntegration, withIntegrationLock, type Plan } from "./integration.ts";
+import { checkParent, cleanupStatus, createWorkspace, git, removeWorkspace, requireClean, validateWorkspace, type Workspace } from "./worktree.ts";
 import type { Board } from "./tasks.ts";
 
 type Attempt = NonNullable<ReturnType<Board["attempt"]>>;
@@ -47,7 +46,6 @@ export function review(board: Board, session: string, id: string, offset = 0) {
 function reconcile(board: Board, id: string, a: Attempt, w: Workspace) {
   const p = a.approval!;
   checkParent(w);
-  if (existsSync(join(w.common, "pi-integration.lock"))) throw new Error("Integration lock present; inspect the Git worker before recovery");
   if (integrated(w, p)) {
     board.integrationResult(id, a);
     return `Recovered integration of ${id} at ${p.target}`;
@@ -66,6 +64,19 @@ export async function workspaceCommand(
 ): Promise<string> {
   const [action, raw, head, ...extra] = input.split(/\s+/);
   const id = raw?.toUpperCase();
+  if (action === "review") {
+    ready();
+    if (!id || extra.length || (head && !/^\d+$/.test(head))) throw new Error("Use review T1 [offset]");
+    const a = board.attempt(id)!;
+    const w = owned(board, session, id, a);
+    const result = inspect(w, Number(head ?? 0));
+    let status = "";
+    if (a.integrated && a.reviewed && a.status === "verified") {
+      try { cleanupStatus(w, a.reviewed, a.integrated); status = "Eligible for cleanup; safety checks will repeat."; }
+      catch (error) { status = `Keep workspace: ${error}`; }
+    }
+    return [status, a.conflict, result.text].filter(Boolean).join("\n");
+  }
   if (!id || extra.length || (action === "cleanup" ? head : !head)) throw new Error("Use integrate T1 <full reviewed SHA> or cleanup T1");
   ready();
   const a = board.attempt(id)!;
@@ -77,12 +88,12 @@ export async function workspaceCommand(
     return `Cleaned ${id} at ${w.path}`;
   }
   if (action !== "integrate" || head !== a.reviewed || a.integrated) throw new Error("Expected an unintegrated verified task and its exact reviewed commit");
-  if (a.approval) return reconcile(board, id, a, w);
+  if (a.approval) return withIntegrationLock(w, () => reconcile(board, id, a, w));
   if (board.uncertain) throw new Error(`Reconcile ${board.uncertain} first`);
   let plan: Plan;
   try { plan = planIntegration(w, head); }
   catch (error) {
-    const reason = String(error).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, 1500);
+    const reason = (error instanceof Error ? error.message : String(error)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, 1500);
     board.integrationResult(id, a, `Integration blocked: ${reason}`);
     throw new Error(`${reason}. Workspace retained; inspect and reopen for correction if needed.`);
   }
@@ -90,12 +101,12 @@ export async function workspaceCommand(
     `Worker ${a.owner} · run ${a.runId}\nReviewed ${head}\n${w.parent}\n${plan.parent} → ${plan.target}\nThis updates the parent branch and checkout. No automatic rollback.`);
   if (!ok) return "Integration cancelled; no approval saved";
   ready();
-  board.approve(id, a, plan);
-  const approved = board.attempt(id)!;
-  try { integrate(w, plan); }
-  catch (error) {
+  try {
+    integrate(w, plan, () => board.approve(id, a, plan));
+    board.integrationResult(id, board.attempt(id)!);
+  } catch (error) {
+    if (board.uncertain !== id) throw error;
     throw new Error(`${error}. Inspect Git state, then repeat the same integrate command to reconcile only.`);
   }
-  board.integrationResult(id, approved);
   return `Integrated ${id} at ${plan.target}. Checkout retained until /heswiredin cleanup ${id}.`;
 }

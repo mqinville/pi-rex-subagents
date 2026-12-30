@@ -31,6 +31,7 @@ const SUBCOMMANDS = [
   { value: "off", label: "off", description: "Turn it off and restore the previous tools" },
   { value: "status", label: "status", description: "Show the mode, its tools and a summary" },
   { value: "tasks", label: "tasks", description: "Show tasks, queue and worker usage" },
+  { value: "review", label: "review", description: "Inspect Git evidence and cleanup safety: T1 [offset]" },
   { value: "integrate", label: "integrate", description: "Approve a verified worktree: T1 <full reviewed SHA>" },
   { value: "cleanup", label: "cleanup", description: "Remove a safe integrated worktree: T1" },
   ...["limit", "budget", "pause", "resume", "cancel", "prioritize"].map(value => ({ value, label: value, description: "Manage the director queue" })),
@@ -302,7 +303,7 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
       const input = args.trim();
       const reject = (reason: string) => ctx.ui.notify(`Director mode: ${reason}`, "warning");
 
-      if (/^(integrate|cleanup)(?:\s|$)/i.test(input)) {
+      if (/^(?:(?:integrate|cleanup)(?:\s|$)|review\s+t\d+(?:\s+\d+)?$)/i.test(input)) {
         if (!isActive() || !hooks.workspace || !ctx.hasUI) return reject("workspace actions require interactive director mode.");
         try { ctx.ui.notify(await hooks.workspace(input.toLowerCase(), ctx), "info"); }
         catch (error) { reject(String(error)); }

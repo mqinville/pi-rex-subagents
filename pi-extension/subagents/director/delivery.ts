@@ -9,6 +9,8 @@ export interface Assignment {
   taskId?: string;
   /** Set when the worker must run in its own checkout, never the shared one. */
   workspace?: Workspace;
+  /** Shared dependent must start at the parent root checked by the scheduler. */
+  requireRoot?: boolean;
 }
 export interface Receipt extends Assignment {
   name: string;

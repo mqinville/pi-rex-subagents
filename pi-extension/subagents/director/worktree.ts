@@ -448,28 +448,9 @@ function partlyRemoved(w: Workspace, left: string[], cause?: unknown): Error {
  * Does nothing if a previous call already removed it.
  */
 export function removeWorkspace(w: Workspace, head: string, integrated: string): void {
-  requireOid(head, "Reviewed head");
-  requireOid(integrated, "Integrated commit");
-  checkParent(w);
-  if (!isAncestor(w.parent, w.base, head) || !isAncestor(w.parent, head, integrated)) {
-    throw new Error("The reviewed work is not part of the integrated commit");
-  }
-  if (!isAncestor(w.parent, integrated, "HEAD")) throw new Error("The integrated commit is not in the parent's HEAD");
-
-  const before = remains(w);
-  if (!before.length) return;
-  if (before.length < 3) throw partlyRemoved(w, before);
-
-  validateWorkspace(w);
-  if (git(w.path, "rev-parse", "--verify", "HEAD^{commit}") !== head) {
-    throw new Error("Workspace has commits that were not reviewed");
-  }
-  if (git(w.path, "for-each-ref", "--count=1", "refs/worktree", "refs/bisect", "refs/rewritten")) {
-    throw new Error("Workspace has private refs that would be lost");
-  }
-  refuseOrphans(w);
-  const locked = isLocked(w);
-  requireClean(w.path, true);
+  const status = cleanupStatus(w, head, integrated);
+  if (status === "gone") return;
+  const locked = status === "locked";
   if (locked) git(w.parent, "worktree", "unlock", w.path);
   try {
     // Git itself refuses if files changed since, or if someone locked it again.
@@ -489,4 +470,31 @@ export function removeWorkspace(w: Workspace, head: string, integrated: string):
   }
   const left = remains(w);
   if (left.length) throw partlyRemoved(w, left);
+}
+
+/** Read-only preview. Removal always repeats all checks. */
+export function cleanupStatus(w: Workspace, head: string, integrated: string) {
+  requireOid(head, "Reviewed head");
+  requireOid(integrated, "Integrated commit");
+  checkParent(w);
+  if (!isAncestor(w.parent, w.base, head) || !isAncestor(w.parent, head, integrated)) {
+    throw new Error("The reviewed work is not part of the integrated commit");
+  }
+  if (!isAncestor(w.parent, integrated, "HEAD")) throw new Error("The integrated commit is not in the parent's HEAD");
+
+  const before = remains(w);
+  if (!before.length) return "gone";
+  if (before.length < 3) throw partlyRemoved(w, before);
+
+  validateWorkspace(w);
+  if (git(w.path, "rev-parse", "--verify", "HEAD^{commit}") !== head) {
+    throw new Error("Workspace has commits that were not reviewed");
+  }
+  if (git(w.path, "for-each-ref", "--count=1", "refs/worktree", "refs/bisect", "refs/rewritten")) {
+    throw new Error("Workspace has private refs that would be lost");
+  }
+  refuseOrphans(w);
+  const locked = isLocked(w);
+  requireClean(w.path, true);
+  return locked ? "locked" : "unlocked";
 }
