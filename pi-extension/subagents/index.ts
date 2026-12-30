@@ -44,6 +44,7 @@ import {
   launchProcessAlive,
   readExitCodeFile,
   readSessionState,
+  sessionStatePath,
   writeSessionState,
   type PersistedFailed,
   type PersistedSubagent,
@@ -83,6 +84,7 @@ import {
   seedSubagentSessionFile,
   summarizeSessionStats,
   writeSubagentLoadout,
+  type MessageEntry,
   type NameRegistry,
   type SessionStats,
   type SubagentLoadout,
@@ -1775,13 +1777,13 @@ function groupEnv(sessionId: string): Record<string, string> {
 async function launchSubagent(
   params: Static<typeof SubagentParams>,
   ctx: LaunchCtx,
+  agentDefs: AgentDefinition,
   director?: Assignment,
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
   const subagentName = params.name || params.agent || "subagent";
   const id = director?.runId ?? Math.random().toString(16).slice(2, 10);
 
-  const agentDefs = params.agent ? loadAgentDefaults(params.agent) : null;
   const effectiveModel = params.model ?? agentDefs?.model;
   const effectiveTools = agentDefs?.tools;
   const effectiveSkills = agentDefs?.skills;
@@ -2529,19 +2531,15 @@ async function waitForOutcome(running: RunningSubagent, signal: AbortSignal): Pr
   }
 }
 
-/** Read and remove the `.exit` error sidecar written by subagent-done.ts. */
-function takeErrorSidecar(sessionFile: string): string | null {
+/** Keep the error sidecar recoverable until the run is retired. */
+function readErrorSidecar(sessionFile: string): string | null {
   const exitFile = `${sessionFile}.exit`;
   try {
     if (!existsSync(exitFile)) return null;
     const data = JSON.parse(readFileSync(exitFile, "utf-8"));
-    unlinkSync(exitFile);
     return interpretExitSidecar(data).errorMessage ?? null;
   } catch {
-    try {
-      unlinkSync(exitFile);
-    } catch {}
-    return null;
+    return "Could not read worker error record";
   }
 }
 
@@ -2563,12 +2561,17 @@ function interpretExitSidecar(data: any): { reason: "done" | "error"; exitCode: 
   return { reason: "done", exitCode: 0 };
 }
 
-function piSummary(sessionFile: string, entryCountBefore: number | undefined, fallback: string): string {
-  if (!existsSync(sessionFile)) return fallback;
+function piSummary(sessionFile: string, entryCountBefore?: number): { text?: string; error?: string } {
+  if (!existsSync(sessionFile)) return {};
   try {
-    return findLastAssistantMessage(getNewEntries(sessionFile, entryCountBefore ?? 0)) ?? fallback;
+    const entries = getNewEntries(sessionFile, entryCountBefore ?? 0);
+    const last = entries.findLast((e): e is MessageEntry =>
+      e.type === "message" && (e as MessageEntry).message?.role === "assistant")?.message;
+    const error = last?.stopReason === "error" || last?.stopReason === "aborted"
+      ? last.errorMessage || `Worker turn ended with ${last.stopReason}` : undefined;
+    return { text: findLastAssistantMessage(entries) ?? undefined, error };
   } catch {
-    return fallback;
+    return {};
   }
 }
 
@@ -2603,9 +2606,9 @@ function outcomeDetail(result: SubagentResult): string | undefined {
  * failure keeps it open (tracked in failedSubagents) so the user can read it;
  * a pane the user closed is reported as cancelled; a vanished one as lost.
  */
-async function finishSubagent(running: RunningSubagent, outcome: WatchOutcome): Promise<SubagentResult> {
+async function finishSubagent(running: RunningSubagent, outcome: WatchOutcome, signal?: AbortSignal): Promise<SubagentResult> {
   const result = await assembleResult(running, outcome);
-  if (!running.director) retire(running, result);
+  if (!running.director && !signal?.aborted) retire(running, result);
   return result;
 }
 
@@ -2624,7 +2627,7 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
   if (outcome.kind === "cancelled" || outcome.kind === "closed" || outcome.kind === "lost") {
     if (outcome.kind === "cancelled") await closePane();
     else if (gctx) forgetSubagentBlock(gctx, running.blockId);
-    const partial = running.cli === "claude" ? null : piSummary(sessionFile, running.entryCountBefore, "");
+    const partial = running.cli === "claude" ? null : piSummary(sessionFile, running.entryCountBefore).text;
     const status = outcome.kind === "lost" ? "lost" : "cancelled";
     return {
       name,
@@ -2658,8 +2661,6 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
     let claudeSessionId: string | null = null;
     if (running.sentinelFile) {
       claudeSessionId = copyClaudeSession(running.sentinelFile);
-      try { unlinkSync(running.sentinelFile); } catch {}
-      try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
     }
     const failed = exitCode !== 0;
     if (failed) markFailed(running, `exit code ${exitCode}`);
@@ -2672,7 +2673,9 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
   }
 
   const exitCode = outcome.kind === "exited" ? outcome.exitCode : 0;
-  const errorMessage = takeErrorSidecar(sessionFile);
+  const output = piSummary(sessionFile, running.entryCountBefore);
+  const errorMessage = readErrorSidecar(sessionFile) ?? output.error ??
+    (running.director && existsSync(askingMarkerPath(sessionFile)) ? "Worker exited with an unanswered question" : undefined);
   const fallback = errorMessage
     ? `Subagent error: ${errorMessage}`
     : exitCode !== 0
@@ -2682,7 +2685,7 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
       : running.entryCountBefore !== undefined
         ? "Resumed session exited without new output"
         : "Sub-agent exited without output";
-  const summary = piSummary(sessionFile, running.entryCountBefore, fallback);
+  const summary = output.text ?? fallback;
   const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
   const subagentSessionId = running.resumedSessionId ?? (existsSync(sessionFile) ? getSessionId(sessionFile) : null);
 
@@ -2719,8 +2722,7 @@ function markFailed(running: RunningSubagent, reason: string): void {
  * null when watching stopped because this pi is reloading or exiting (the
  * subagent keeps running and is picked up again on the next session_start).
  */
-async function watchSubagent(running: RunningSubagent, signal: AbortSignal): Promise<SubagentResult | null> {
-  const combined = AbortSignal.any([signal, getModuleAbortSignal()]);
+async function watchSubagent(running: RunningSubagent, combined: AbortSignal): Promise<SubagentResult | null> {
   const tick = setInterval(() => {
     observeRunningSubagent(running);
     deliverPendingQuestion(running);
@@ -2728,7 +2730,7 @@ async function watchSubagent(running: RunningSubagent, signal: AbortSignal): Pro
   try {
     const outcome = await waitForOutcome(running, combined);
     if (outcome.kind === "detached") return null;
-    return await finishSubagent(running, outcome);
+    return await finishSubagent(running, outcome, combined);
   } catch (err: any) {
     if (combined.aborted) return null;
     markFailed(running, `watcher error: ${err?.message ?? String(err)}`);
@@ -2751,6 +2753,9 @@ async function watchSubagent(running: RunningSubagent, signal: AbortSignal): Pro
 // ── Persistence (main session only) ──
 
 let persistArtifactDir: string | null = null;
+// A shutdown before the deferred reattach must not replace live records with an empty map.
+let stateReady = true;
+let writeWarning = false;
 
 function toPersisted(r: RunningSubagent): PersistedSubagent {
   return {
@@ -2806,14 +2811,16 @@ function fromPersisted(p: PersistedSubagent): RunningSubagent {
 
 /** Write every running/failed subagent of the main session to disk. */
 function persistSessionState(): void {
-  if (!isMainSession() || !persistArtifactDir) return;
+  if (!isMainSession() || !persistArtifactDir || !stateReady) return;
   const group: GroupState = groupContext?.group ?? createGroupState();
-  writeSessionState(persistArtifactDir, {
+  const written = writeSessionState(persistArtifactDir, {
     version: 1,
     group: { layerId: group.layerId, mode: group.mode, restoreBounds: group.restoreBounds },
     running: [...runningSubagents.values()].map(toPersisted),
     failed: [...failedSubagents.values()].map<PersistedFailed>((f) => ({ ...f })),
   });
+  if (!written && !writeWarning) latestCtx?.ui.notify("Could not save Rex worker state. Keep this session open until storage is available.", "error");
+  writeWarning = !written;
 }
 
 // ── Result delivery ──
@@ -2839,6 +2846,13 @@ function retire(running: RunningSubagent, result: SubagentResult) {
   recordOutcome(running, result.status ?? "failed", outcomeDetail(result));
   runningSubagents.delete(running.id);
   persistSessionState();
+  if (running.sentinelFile && result.claudeSessionId) {
+    try { unlinkSync(running.sentinelFile); } catch {}
+    try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
+  }
+  if (result.errorMessage) {
+    try { unlinkSync(`${running.sessionFile}.exit`); } catch {}
+  }
 }
 
 function deliverResult(
@@ -2874,19 +2888,21 @@ function deliverResult(
 /** Start watching a running subagent in the background and deliver its result once. */
 function startWatching(pi: ExtensionAPI, running: RunningSubagent, opts?: { triggerTurn?: boolean }): void {
   const watcherAbort = new AbortController();
+  const lifetime = AbortSignal.any([watcherAbort.signal, getModuleAbortSignal()]);
   running.abortController = watcherAbort;
   startWidgetRefresh();
   startStatusRefresh(pi);
   ensureViewWatch();
 
-  watchSubagent(running, watcherAbort.signal)
+  watchSubagent(running, lifetime)
     .then((result) => {
       // Detached by a reload or exit: picked up again later. The captured ctx is
       // stale by now, and touching it (updateWidget) would crash pi.
-      if (!result) return;
+      if (!result || lifetime.aborted) return;
       complete(pi, running, result, opts?.triggerTurn ?? true);
     })
     .catch((err) => {
+      if (lifetime.aborted) return;
       updateWidget();
       pi.sendMessage(
         {
@@ -2983,8 +2999,13 @@ async function checkViewForClosedPanes(): Promise<void> {
  */
 async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void> {
   if (!persistArtifactDir) return;
+  const lifetime = getModuleAbortSignal();
   const state = readSessionState(persistArtifactDir);
+  if (!state && existsSync(sessionStatePath(persistArtifactDir))) {
+    throw new Error(`Cannot read ${sessionStatePath(persistArtifactDir)}. Existing state preserved; repair it and reload.`);
+  }
   if (!state) {
+    stateReady = true;
     directors.get(pi)?.recover(latestCtx!, [], reason === "reload");
     return;
   }
@@ -3003,6 +3024,7 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
     runningSubagents.set(p.id, running);
     restored.push(running);
   }
+  stateReady = true;
   let delivered: Set<string> | undefined;
   try {
     delivered = directors.get(pi)?.recover(latestCtx!, [...runningSubagents.keys()], triggerAway);
@@ -3015,7 +3037,7 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
       continue;
     }
     const exists = await blockExists(running.blockId).catch(() => null);
-    if (runningSubagents.get(running.id) !== running) return;
+    if (lifetime.aborted || runningSubagents.get(running.id) !== running) return;
     const exitCode = readExitCodeFile(running.exitCodeFile);
     const alive = launchProcessAlive(running.pidFile);
     const decision = classifyReattach({ blockExists: exists, exitCode, processAlive: alive });
@@ -3028,7 +3050,9 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
     const result = await finishSubagent(
       running,
       decision === "finished" ? { kind: "exited", exitCode: exitCode! } : { kind: "lost" },
+      lifetime,
     );
+    if (lifetime.aborted) return;
     try { complete(pi, running, result, triggerAway); }
     catch (error) { latestCtx?.ui.notify(`Result for ${running.name} needs recovery: ${error}`, "error"); }
   }
@@ -3302,7 +3326,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     directory: ctx => getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId()),
     lookup: (dir, name) => {
       const entry = resolveNameInRegistry(dir, name);
-      return entry ? { ...entry, resumable: existsSync(entry.sessionFile) && !!readSubagentLoadout(entry.sessionFile) } : undefined;
+      return entry ? { ...entry, resumable: existsSync(entry.sessionFile) && !!readSubagentLoadout(entry.sessionFile, entry.agent) } : undefined;
     },
     busy: name => reservedNames.has(name) || [...runningSubagents.values()].some(r => r.name === name),
   }) : undefined;
@@ -3325,6 +3349,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     getGroupContext(sessionId);
     if (!isMainSession()) return; // nested subagents don't reattach
     persistArtifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
+    stateReady = false;
+    writeWarning = false;
     void pruneOwnedBlocks(getStateDir()).catch(() => {});
     const reason = (event as any)?.reason ?? "startup";
     // Defer so pi finishes starting the session before results are delivered.
@@ -3348,6 +3374,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   // running and are reattached by the next session_start (/reload, restart).
   // A subagent that itself exits still closes its own children, as before.
   pi.on("session_shutdown", async (_event, _ctx) => {
+    if (latestPi === pi) latestPi = null;
     if (widgetInterval) {
       clearInterval(widgetInterval);
       widgetInterval = null;
@@ -3439,10 +3466,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // top-level `fork: true` clone, which has no role and inherits the
         // caller's own already-trusted toolset. Without this guard a missing or
         // unknown `agent` silently launches an unrestricted, full-toolset child.
-        const permittedAgents = SUBAGENT_ALLOWLIST
-          ? [...SUBAGENT_ALLOWLIST]
-          : discoverAgentDefinitions().map((a) => a.name);
-        const permittedSet = new Set(permittedAgents);
+        // Authorize and launch the very same definition: frontmatter names
+        // need not match filenames, and a later lookup could drop restrictions.
+        const definitions = discoverAgentDefinitions();
+        const permittedAgents = definitions.map(a => a.name);
+        const definition = definitions.find(a => a.name === params.agent);
         const permittedList = permittedAgents.join(", ") || "(none)";
 
         if (!params.agent) {
@@ -3457,7 +3485,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             ],
             details: { error: "agent required" },
           };
-        } else if (!permittedSet.has(params.agent)) {
+        } else if (!definition) {
           return {
             content: [
               {
@@ -3528,7 +3556,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // (or launch fails) — from then on uniqueRunningName tracks it.
         let running;
         try {
-          running = await launchSubagent(params, ctx, assignment);
+          running = await launchSubagent(params, ctx, definition, assignment);
         } catch (err: any) {
           const message = err?.message ?? String(err);
           return {
@@ -3961,11 +3989,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // Reconstruct the sandbox from the snapshot written at spawn time.
         // Without it we cannot safely resume: relaunching bare would load every
         // global extension + the full toolset. Refuse rather than escalate.
-        const loadout = readSubagentLoadout(sessionPath);
+        const loadout = readSubagentLoadout(sessionPath, entry.agent);
         if (!loadout) {
           const err =
             `Cannot safely resume "${requestedName}": no sandbox snapshot found for this session ` +
-            `(it predates sandboxed resume, or its .loadout.json sidecar was removed). ` +
+            `(missing, invalid or mismatched .loadout.json sidecar). ` +
             `Resuming would relaunch with all global extensions and the full toolset, so this is refused. ` +
             `Re-run the task as a fresh subagent instead.`;
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };

@@ -175,10 +175,13 @@ export function readSessionState(artifactDir: string): PersistedSessionState | n
   };
 }
 
-export function writeSessionState(artifactDir: string, state: PersistedSessionState): void {
+export function writeSessionState(artifactDir: string, state: PersistedSessionState): boolean {
   try {
     writeJsonAtomic(sessionStatePath(artifactDir), state);
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Exit code the launch script recorded, or null if it hasn't exited. */

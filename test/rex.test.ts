@@ -881,6 +881,35 @@ describe("finishing subagents", () => {
     assert.ok(!existsSync(`${running.sessionFile}.exit`));
   });
 
+  it("does not retire a run after the observer detached during pane closure", async () => {
+    const running = await spawnRunning("detach", [assistant("done")]);
+    testApi.runningSubagents.set(running.id, running);
+    const lifetime = new AbortController();
+    const finishing = testApi.finishSubagent(running, { kind: "exited", exitCode: 0 }, lifetime.signal);
+    lifetime.abort("detach");
+    await finishing;
+    assert.equal(testApi.runningSubagents.get(running.id), running);
+  });
+
+  it("retains managed error evidence until the director can journal it", async () => {
+    const running = { ...await spawnRunning("retained"), director: { runId: "retained", taskId: "T1" } };
+    const sidecar = `${running.sessionFile}.exit`;
+    writeFileSync(sidecar, JSON.stringify({ type: "error", errorMessage: "overloaded" }));
+    for (let i = 0; i < 2; i++) {
+      const result = await testApi.finishSubagent(running, { kind: "exited", exitCode: 0 });
+      assert.equal(result.status, "failed");
+      assert.ok(existsSync(sidecar));
+    }
+  });
+
+  it("recognizes a terminal provider error even when its sidecar is missing", async () => {
+    const last = assistant("partial answer");
+    const running = await spawnRunning("fallback", [{ ...last, message: { ...last.message, stopReason: "error", errorMessage: "overloaded" } }]);
+    const result = await testApi.finishSubagent(running, { kind: "exited", exitCode: 0 });
+    assert.equal(result.status, "failed");
+    assert.equal(result.errorMessage, "overloaded");
+  });
+
   it("a pane closed by hand is reported as cancelled", async () => {
     const running = await spawnRunning("gone");
     const result = await testApi.finishSubagent(running, { kind: "closed" });

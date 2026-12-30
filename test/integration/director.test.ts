@@ -80,7 +80,7 @@ describe("director", { skip: !rexAvailable(), timeout: 180_000 }, () => {
       }),
     );
     writeFileSync(
-      join(env.dir, ".pi", "agents", "director-worker.md"),
+      join(env.dir, ".pi", "agents", "different-filename.md"),
       [
         "---",
         "name: director-worker",

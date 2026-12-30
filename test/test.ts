@@ -336,6 +336,19 @@ describe("session.ts", () => {
       agentDir: "/home/u/.pi/agent",
     };
 
+    it("rejects partial or mismatched loadouts instead of resuming unrestricted", () => {
+      const sf = join(dir, "invalid.jsonl");
+      for (const invalid of [{}, [], { ...sample, toolAllowlist: undefined }, { ...sample, toolAllowlist: "" }, { ...sample, spawnable: [true] }]) {
+        writeFileSync(`${sf}.loadout.json`, JSON.stringify(invalid));
+        assert.equal(readSubagentLoadout(sf), null);
+      }
+      writeSubagentLoadout(sf, sample);
+      assert.equal(readSubagentLoadout(sf, "scout"), null);
+      assert.deepEqual(readSubagentLoadout(sf, "worker"), sample);
+      writeSubagentLoadout(sf, { ...sample, toolAllowlist: null });
+      assert.equal(readSubagentLoadout(sf)?.toolAllowlist, null);
+    });
+
     it("writes the sidecar next to the session file", () => {
       const sf = join(dir, "s1.jsonl");
       writeSubagentLoadout(sf, sample);

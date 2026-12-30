@@ -26,6 +26,8 @@ export interface MessageEntry extends SessionEntry {
   type: "message";
   message: {
     role: "user" | "assistant" | "toolResult";
+    stopReason?: string;
+    errorMessage?: string;
     content: Array<{ type: string; text?: string; [key: string]: unknown }>;
   };
 }
@@ -138,12 +140,23 @@ export function writeSubagentLoadout(sessionFile: string, loadout: SubagentLoado
 }
 
 /** Read a subagent's loadout snapshot, or null if absent/unparseable. */
-export function readSubagentLoadout(sessionFile: string): SubagentLoadout | null {
+export function readSubagentLoadout(sessionFile: string, expectedAgent?: string | null): SubagentLoadout | null {
   try {
     const p = loadoutSidecarPath(sessionFile);
     if (!existsSync(p)) return null;
     const parsed = JSON.parse(readFileSync(p, "utf8"));
-    if (!parsed || typeof parsed !== "object") return null;
+    // Missing toolAllowlist must not be interpreted as an unrestricted spawn.
+    // Only childExtensions was optional in older snapshots.
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const text = (v: unknown) => typeof v === "string" && v.trim() !== "";
+    const strings = (v: unknown) => v === null || (Array.isArray(v) && v.every(text));
+    for (const field of ["agent", "toolAllowlist", "model", "thinking", "identity", "cwd", "agentDir"]) {
+      if (parsed[field] !== null && !text(parsed[field])) return null;
+    }
+    if (expectedAgent !== undefined && parsed.agent !== expectedAgent) return null;
+    if (![null, "append", "replace"].includes(parsed.systemPromptMode)) return null;
+    if (typeof parsed.autoExit !== "boolean" || !strings(parsed.spawnable)) return null;
+    if (parsed.childExtensions !== undefined && !strings(parsed.childExtensions)) return null;
     return parsed as SubagentLoadout;
   } catch {
     return null;
