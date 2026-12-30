@@ -692,8 +692,20 @@ export class Board {
   attempt(id: string) { return structuredClone(latest(find(this.state, id))); }
 
   overlaps(id: string, paths: string[]) {
-    return this.state.tasks.filter(t => t.id !== id && latest(t) &&
-      t.files.some(f => paths.some(path => overlaps(f, path)))).map(t => t.id);
+    const current = latest(find(this.state, id))?.workspace;
+    const notes: string[] = [];
+    for (const t of this.state.tasks) {
+      const a = latest(t);
+      if (!a || t.id === id) continue;
+      if (t.files.some(f => paths.some(path => overlaps(f, path)))) notes.push(`${t.id} (declared)`);
+      if (!current || !a.workspace || !a.reviewed || a.integrated || a.workspace.common !== current.common) continue;
+      // Compare immutable reviewed snapshots, not another worker's live index.
+      try {
+        const modified = git(current.parent, "diff", "--name-only", "--no-renames", "-z", a.workspace.base, a.reviewed, "--");
+        if (modified.split("\0").some(p => p && paths.some(path => overlaps(p, path)))) notes.push(`${t.id} (reviewed changes)`);
+      } catch { notes.push(`${t.id} (could not compare)`); }
+    }
+    return notes;
   }
 
   needsParentRoot(id: string) {

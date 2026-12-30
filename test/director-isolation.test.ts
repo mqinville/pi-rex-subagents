@@ -102,6 +102,7 @@ test("verified dependency stays blocked through interrupted integration; exact e
   assert.match(restored.blocked(child.id)!, /integration/);
   const answer = await workspaceCommand(restored, "s", `integrate ${id} ${head}`, () => {}, assert.fail);
   assert.match(answer, /Recovered/);
+  assert.match(await workspaceCommand(restored, "s", `review ${id}`, () => {}, assert.fail), /Eligible for cleanup/);
   assert.equal(restored.blocked(child.id), undefined);
   git(parent, "switch", "--detach", base);
   assert.match(restored.blocked(child.id)!, /requires/);
@@ -109,6 +110,22 @@ test("verified dependency stays blocked through interrupted integration; exact e
   git(parent, "switch", "main");
   restored.take(child.id, "next");
   assert.equal(checkout(restored, "s", child.id, "next", false).base, head);
+});
+
+test("review compares actual snapshots independently of declarations and shows reversals hidden by a base diff", t => {
+  const { board, verified, add, commit, parent } = fixture(t);
+  const { id } = verified();
+  commit(parent, "parent update");
+  const job = add(true);
+  board.take(job.id, "another");
+  const w = checkout(board, "s", job.id, "another", false);
+  commit(parent, "later");
+  git(w.path, "merge", "--ff-only", "main");
+  commit(w.path, "parent update");
+  board.finish("another", "completed", "ok");
+  assert.match(review(board, "s", job.id), /Fast-forward diff from current parent[^]*-later/);
+  commit(w.path, "another");
+  assert.ok(review(board, "s", job.id).includes(`${id} (reviewed changes)`));
 });
 
 test("a lost approval at the original endpoint expires, and an altered head cannot consume a dialog", async t => {

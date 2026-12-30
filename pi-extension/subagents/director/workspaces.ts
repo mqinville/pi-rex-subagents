@@ -37,7 +37,7 @@ export function review(board: Board, session: string, id: string, offset = 0) {
   const result = inspect(w, offset);
   if (a.status === "awaiting review" && !offset) board.review(id, a, result.clean ? result.head : undefined);
   const overlaps = board.overlaps(id, result.paths);
-  const note = overlaps.length ? `Potential overlap with ${overlaps.join(", ")} (declared paths, not a merge conflict).` : "";
+  const note = overlaps.length ? `Potential overlap with ${overlaps.join(", ")} (not necessarily a merge conflict).` : "";
   return [note, result.clean ? "" : "Uncommitted work: send a correction to commit before verification.", result.text].filter(Boolean).join("\n");
 }
 
@@ -97,8 +97,9 @@ export async function workspaceCommand(
     board.integrationResult(id, a, `Integration blocked: ${reason}`);
     throw new Error(`${reason}. Workspace retained; inspect and reopen for correction if needed.`);
   }
+  const delta = git(w.parent, "diff", "--no-color", "--shortstat", plan.parent, plan.target, "--") || "No net file changes";
   const ok = await confirm(`Integrate ${id} into ${plan.branch}?`,
-    `Worker ${a.owner} · run ${a.runId}\nReviewed ${head}\n${w.parent}\n${plan.parent} → ${plan.target}\nThis updates the parent branch and checkout. No automatic rollback.`);
+    `Worker ${a.owner} · run ${a.runId}\nReviewed ${head}\n${w.parent}\n${plan.parent} → ${plan.target}\n${delta}\n${plan.parent === plan.target ? "Already contained; record inclusion only." : "Update the parent branch and checkout, including worker history. No automatic rollback."}`);
   if (!ok) return "Integration cancelled; no approval saved";
   ready();
   try {

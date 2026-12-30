@@ -120,7 +120,7 @@ function detail(cwd: string, title: string, range: string[] | "unstaged", found:
   return [lines(title, statusLines(found)), ...notes, sanitize(redact(body))].join("\n");
 }
 
-function parentDrift(w: Workspace, workerPaths: Set<string>): string {
+function parentDrift(w: Workspace, workerPaths: Set<string>, reviewed: string): string {
   try {
     const head = git(w.parent, "rev-parse", "--verify", "HEAD^{commit}");
     const commits = git(w.parent, "log", "--no-show-signature", "--format=%H %s", `${w.base}..${head}`, "--");
@@ -132,12 +132,17 @@ function parentDrift(w: Workspace, workerPaths: Set<string>): string {
       ...list(w.parent, "ls-files", "--others", "--exclude-standard", "-z"),
     ];
     const overlaps = [...new Set([...committed, ...pending])].filter((p) => workerPaths.has(p)).sort();
+    // A correction may have merged the current parent and reverted one of
+    // its changes. The original base diff alone would hide that reversal.
+    const relative = head !== w.base && head !== reviewed && git(w.parent, "rev-list", "--max-count=1", head, "--not", reviewed) === ""
+      ? detail(w.parent, "Fast-forward diff from current parent", [head, reviewed], changes(w.parent, [head, reviewed])) : "";
     return [
       `## Parent\nHEAD ${head}${head === w.base ? " (unchanged since base)" : " (moved since base)"}`,
       contained ? "" : "WARNING: the parent no longer contains the base commit.",
       lines("Parent commits since base", commits ? sanitize(redact(commits)).split("\n") : []),
       lines("Parent uncommitted paths", [...new Set(pending)].map(quote)),
       lines("Overlapping paths (changed by worker and parent)", overlaps.map(quote)),
+      relative,
     ]
       .filter(Boolean)
       .join("\n");
@@ -188,7 +193,7 @@ export function inspect(w: Workspace, offset = 0): { head: string; clean: boolea
     lines("Unstaged", statusLines(unstaged)),
     lines("Untracked (not ignored; contents not read)", untracked.map(quote)),
     hidden.length ? lines("Hidden from status (assume-unchanged or skip-worktree)", hidden.map(quote)) : "",
-    parentDrift(w, new Set(paths)),
+    parentDrift(w, new Set(paths), head),
     detail(w.path, "Net diff base..head", [w.base, head], net),
     staged.length ? detail(w.path, "Staged diff", ["--cached"], staged) : "",
     unstaged.length ? detail(w.path, "Unstaged diff", "unstaged", unstaged) : "",
