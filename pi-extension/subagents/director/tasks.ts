@@ -5,9 +5,10 @@
  *
  * No pi or Rex calls live here. Every change is written to disk before it
  * becomes visible in memory, so a failed write leaves the board as it was.
+ * A board that another pi process changed since it was loaded refuses to save.
  */
-import { readFileSync } from "node:fs";
-import { join, posix } from "node:path";
+import { closeSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
 import { writeJsonAtomic } from "../state.ts";
 import type { Report } from "./reports.ts";
 
@@ -47,13 +48,41 @@ interface Task {
   attempts: Attempt[];
 }
 
+/** An authorized launch waiting for its turn. Holds what `start` needs, except the run ID. */
+export interface Ticket {
+  /** Task ID. A task is queued at most once. */
+  id: string;
+  owner: string;
+  agent: string;
+  /** The correction or takeover reason. Required once the task was attempted. */
+  reason?: string;
+  replaceMissing: boolean;
+  /** Continue the worker's existing session instead of launching a new one. */
+  resume: boolean;
+  /** Fingerprint of the agent profile the launch was authorized with. */
+  profile: string;
+}
+
+interface Policy {
+  /** Most workers to run at once. */
+  limit: number;
+  /** USD. No budget when absent. */
+  budget?: number;
+  paused: boolean;
+}
+
 interface BoardState {
   version: 1;
   workspace?: string;
   brief: string;
   /** Never removed or reordered: task N is at index N - 1. */
   tasks: Task[];
+  /** Next one first. Boards saved before there was a queue have neither this nor a policy. */
+  queue?: Ticket[];
+  policy?: Policy;
 }
+
+const DEFAULT_POLICY: Policy = { limit: 2, paused: false };
 
 // ── Validation ──────────────────────────────────────────────────────────────
 
@@ -99,13 +128,52 @@ function isTask(v: unknown, index: number): boolean {
   );
 }
 
+const hasOnly = (v: object, keys: string[]) => Object.keys(v).every((k) => keys.includes(k));
+
+function isTicket(v: unknown): v is Ticket {
+  return (
+    isObject(v) &&
+    hasOnly(v, ["id", "owner", "agent", "reason", "replaceMissing", "resume", "profile"]) &&
+    [v.id, v.owner, v.agent, v.profile].every(isText) &&
+    (v.reason === undefined || isText(v.reason)) &&
+    typeof v.replaceMissing === "boolean" &&
+    typeof v.resume === "boolean"
+  );
+}
+
+function isPolicy(v: unknown): v is Policy {
+  return (
+    isObject(v) &&
+    hasOnly(v, ["limit", "budget", "paused"]) &&
+    Number.isSafeInteger(v.limit) &&
+    (v.limit as number) > 0 &&
+    (v.budget === undefined || (Number.isFinite(v.budget) && (v.budget as number) > 0)) &&
+    typeof v.paused === "boolean"
+  );
+}
+
+/** Throws when a ticket could never start, whatever happens to other tasks. */
+function assertQueue(state: BoardState): void {
+  const queue = state.queue ?? [];
+  if (new Set(queue.map((t) => t.id)).size !== queue.length) throw new Error("A task is queued twice");
+  for (const ticket of queue) {
+    prepare(state, ticket);
+    if (latest(find(state, ticket.id))?.status === "awaiting review") {
+      throw new Error(`${ticket.id} is queued while awaiting review`);
+    }
+  }
+}
+
 function isBoardState(v: unknown): v is BoardState {
   if (!isObject(v) || v.version !== 1 || !isOptionalString(v.workspace) || typeof v.brief !== "string") return false;
   if (!Array.isArray(v.tasks) || !v.tasks.every(isTask)) return false;
+  if (v.queue !== undefined && !(Array.isArray(v.queue) && v.queue.every(isTicket))) return false;
+  if (v.policy !== undefined && !isPolicy(v.policy)) return false;
   const tasks = v.tasks as Task[];
   const runIds = tasks.flatMap((t) => t.attempts.map((a) => a.runId));
   if (new Set(runIds).size !== runIds.length) return false;
   assertDependencies(tasks);
+  assertQueue(v as unknown as BoardState);
   // Work only starts on verified dependencies, and stops counting when one is reopened.
   const verified = new Set(tasks.filter(isVerified).map((t) => t.id));
   return tasks.every((t) => {
@@ -207,18 +275,104 @@ function statusOf(state: BoardState, task: Task): string {
   return latest(task)?.status ?? (openDependencies(state, task).length > 0 ? "blocked" : "ready");
 }
 
+const ticketFor = (state: BoardState, id: string) => state.queue?.find((t) => t.id === id);
+
+function assertNotQueued(state: BoardState, id: string): void {
+  if (ticketFor(state, id)) throw new Error(`${id} is queued: cancel it first`);
+}
+
+/** Remove and return a task's ticket. */
+function dequeue(state: BoardState, id: string): Ticket {
+  const ticket = ticketFor(state, id);
+  if (!ticket) throw new Error(`${id} is not queued`);
+  state.queue = state.queue!.filter((t) => t !== ticket);
+  return ticket;
+}
+
+/** What currently keeps a task from starting. Other tasks can clear it, so it doesn't stop queueing. */
+function blockerOf(state: BoardState, task: Task, owner?: string): string | undefined {
+  const open = openDependencies(state, task);
+  if (open.length > 0) return `${task.id} is blocked by unverified ${open.join(", ")}`;
+  for (const other of state.tasks) {
+    const active = latest(other);
+    if (other === task || active?.status !== "running") continue;
+    if (active.owner === owner) return `${owner} is still running ${other.id}`;
+    const shared = task.files.filter((f) => other.files.some((o) => overlaps(f, o)));
+    if (shared.length > 0) return `${task.id} overlaps files of running ${other.id}: ${shared.join(", ")}`;
+  }
+}
+
+type Launch = Pick<Ticket, "id" | "owner" | "agent" | "reason" | "replaceMissing"> & { resume?: boolean };
+
+/** Check everything about a launch that doesn't depend on other tasks, and write the worker's brief. */
+function prepare(state: BoardState, launch: Launch): string {
+  const task = find(state, launch.id);
+  const owner = text(launch.owner, "Owner");
+  const agent = text(launch.agent, "Agent");
+  const previous = latest(task);
+  const reason = launch.reason?.trim();
+  let reassigned = false;
+  if (previous?.status === "running" || previous?.status === "verified") {
+    throw new Error(`${task.id} is already ${previous.status}`);
+  }
+  if (previous) {
+    if (!reason) throw new Error(`${task.id} was already attempted: give a correction saying what to fix`);
+    reassigned = launch.replaceMissing || previous.owner !== owner || previous.agent !== agent;
+    const gone = previous.status === "failed" && LOST_OUTCOMES.includes(previous.outcome ?? "");
+    if (reassigned && !gone && !launch.replaceMissing) {
+      throw new Error(`Corrections to ${task.id} must go to the same worker: ${previous.owner} (${previous.agent})`);
+    }
+  } else if (reason) {
+    throw new Error(`${task.id} has no earlier attempt to correct`);
+  }
+  if (launch.resume && (!previous || reassigned)) {
+    throw new Error(`${task.id} can only resume the worker of its last attempt`);
+  }
+  return [
+    `# Task ${task.id}: ${task.title}`,
+    reason &&
+      (reassigned
+        ? `## Taking over\nAn earlier worker's run ended as "${previous?.outcome}" and may have left partial changes:\n${reason}`
+        : `## Correction\nYour previous attempt needs more work:\n${reason}`),
+    state.brief && `## Shared brief\n${state.brief}`,
+    `## Acceptance checks\n${bullets(task.checks)}`,
+    task.files.length > 0 && `## Files\nOnly change these:\n${bullets(task.files)}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/** Add a running attempt and return the worker's brief. */
+function begin(state: BoardState, launch: Launch, runId: string): string {
+  const prompt = prepare(state, launch);
+  const task = find(state, launch.id);
+  const attempt: Attempt = {
+    runId: text(runId, "Run ID"),
+    owner: text(launch.owner, "Owner"),
+    agent: text(launch.agent, "Agent"),
+    status: "running",
+  };
+  if (latest(task)) attempt.correction = text(launch.reason ?? "", "Correction");
+  const used = state.tasks.find((t) => t.attempts.some((a) => a.runId === attempt.runId));
+  if (used) throw new Error(`Run ${attempt.runId} was already used for ${used.id}`);
+  const blocker = blockerOf(state, task, attempt.owner);
+  if (blocker) throw new Error(blocker);
+  task.attempts.push(attempt);
+  return prompt;
+}
+
 export class Board {
   private readonly path: string;
   private state: BoardState;
+  /** The file's exact text for `state`. Undefined while there is no file. */
+  private saved: string | undefined;
 
   /** Throws when the saved board can't be read or trusted, and leaves the file alone. */
   constructor(dir: string, workspace?: string) {
     this.path = join(dir, "director-tasks.json");
-    let raw: string;
-    try {
-      raw = readFileSync(this.path, "utf8");
-    } catch (e: any) {
-      if (e?.code !== "ENOENT") throw new Error(`Cannot read task board ${this.path}: ${e?.message ?? e}`);
+    const raw = this.read();
+    this.saved = raw;
+    if (raw === undefined) {
       this.state = { version: 1, workspace, brief: "", tasks: [] };
       return;
     }
@@ -253,9 +407,79 @@ export class Board {
     });
   }
 
-  /** Shared context for every worker started from now on. Empty clears it. */
+  /** Tickets waiting to start, next one first. A copy. */
+  get queue(): readonly Ticket[] { return structuredClone(this.state.queue ?? []); }
+
+  /** Limits for whoever takes tickets; the board only stores them. A copy. */
+  get policy(): Policy { return { ...(this.state.policy ?? DEFAULT_POLICY) }; }
+
+  setPolicy(policy: Policy): void {
+    if (!isPolicy(policy)) {
+      throw new Error("Policy needs a positive whole limit, paused true or false, and a positive USD budget if any");
+    }
+    this.change((state) => {
+      state.policy = { ...policy };
+    });
+  }
+
+  /**
+   * Authorize a launch for later, blocked or not. Until the ticket is taken or
+   * cancelled, nothing that goes into its prompt can change. Queueing a
+   * correction rejects the result under review, also if it's cancelled later.
+   */
+  enqueue(ticket: Ticket): void {
+    this.change((state) => {
+      const task = find(state, ticket.id);
+      assertNotQueued(state, ticket.id);
+      const { reason, ...rest } = ticket;
+      const entry: Ticket = {
+        ...rest,
+        owner: text(ticket.owner, "Owner"),
+        agent: text(ticket.agent, "Agent"),
+        profile: text(ticket.profile, "Profile"),
+        ...(reason?.trim() ? { reason: reason.trim() } : {}),
+      };
+      if (!isTicket(entry)) throw new Error(`Invalid ticket for ${ticket.id}`);
+      prepare(state, entry);
+      const attempt = latest(task);
+      if (attempt?.status === "awaiting review") invalidate(attempt, `a correction was queued: ${entry.reason}`);
+      state.queue = [...(state.queue ?? []), entry];
+    });
+  }
+
+  cancel(id: string): void {
+    this.change((state) => {
+      dequeue(state, id);
+    });
+  }
+
+  /** Move a ticket to the front of the queue. */
+  prioritize(id: string): void {
+    this.change((state) => {
+      const ticket = dequeue(state, id);
+      state.queue!.unshift(ticket);
+    });
+  }
+
+  /** Why a task can't start right now: open dependencies, overlapping files or, when queued, a busy owner. */
+  blocked(id: string): string | undefined {
+    return blockerOf(this.state, find(this.state, id), ticketFor(this.state, id)?.owner);
+  }
+
+  /** The exact prompt the ticket would start with, even while it's blocked. Changes nothing. */
+  preview(ticket: Ticket): string {
+    return prepare(this.state, ticket);
+  }
+
+  /** Start a queued task: its ticket is used up and the attempt recorded in one write. Returns the worker's brief. */
+  take(id: string, runId: string): string {
+    return this.change((state) => begin(state, dequeue(state, id), runId));
+  }
+
+  /** Shared context for every worker started from now on. Empty clears it. Frozen while anything is queued. */
   setBrief(brief: string): void {
     this.change((state) => {
+      if (state.queue?.length) throw new Error("The brief can't change while tasks are queued");
       state.brief = brief.trim();
     });
   }
@@ -264,6 +488,7 @@ export class Board {
   update(id: string, input: { depends?: string[]; files?: string[]; checks?: string[]; title?: string }): void {
     this.change((state) => {
       const task = find(state, id);
+      assertNotQueued(state, id);
       const status = statusOf(state, task);
       if (status === "running" || status === "verified") throw new Error(`${id} is ${status} and can't be changed`);
       const definition = () => JSON.stringify([task.title, task.checks, task.files, task.depends]);
@@ -319,58 +544,8 @@ export class Board {
     replaceMissing = false,
   ): string {
     return this.change((state) => {
-      const task = find(state, id);
-      const attempt: Attempt = {
-        runId: text(runId, "Run ID"),
-        owner: text(owner, "Owner"),
-        agent: text(agent, "Agent"),
-        status: "running",
-      };
-      const previous = latest(task);
-      const reason = correction?.trim();
-      let reassigned = false;
-      if (previous?.status === "running" || previous?.status === "verified") {
-        throw new Error(`${id} is already ${previous.status}`);
-      }
-      if (previous) {
-        if (!reason) throw new Error(`${id} was already attempted: give a correction saying what to fix`);
-        reassigned = replaceMissing || previous.owner !== attempt.owner || previous.agent !== attempt.agent;
-        const gone = previous.status === "failed" && LOST_OUTCOMES.includes(previous.outcome ?? "");
-        if (reassigned && !gone && !replaceMissing) {
-          throw new Error(`Corrections to ${id} must go to the same worker: ${previous.owner} (${previous.agent})`);
-        }
-        attempt.correction = reason;
-      } else if (reason) {
-        throw new Error(`${id} has no earlier attempt to correct`);
-      }
-
-      const open = openDependencies(state, task);
-      if (open.length > 0) throw new Error(`${id} is blocked by unverified ${open.join(", ")}`);
-
-      for (const other of state.tasks) {
-        if (other.attempts.some((a) => a.runId === attempt.runId)) {
-          throw new Error(`Run ${attempt.runId} was already used for ${other.id}`);
-        }
-        const active = latest(other);
-        if (active?.status !== "running") continue;
-        if (active.owner === attempt.owner) throw new Error(`${attempt.owner} is still running ${other.id}`);
-        const shared = task.files.filter((f) => other.files.some((o) => overlaps(f, o)));
-        if (shared.length > 0) throw new Error(`${id} overlaps files of running ${other.id}: ${shared.join(", ")}`);
-      }
-
-      task.attempts.push(attempt);
-      return [
-        `# Task ${id}: ${task.title}`,
-        reason &&
-          (reassigned
-            ? `## Taking over\nAn earlier worker's run ended as "${previous?.outcome}" and may have left partial changes:\n${reason}`
-            : `## Correction\nYour previous attempt needs more work:\n${reason}`),
-        state.brief && `## Shared brief\n${state.brief}`,
-        `## Acceptance checks\n${bullets(task.checks)}`,
-        task.files.length > 0 && `## Files\nOnly change these:\n${bullets(task.files)}`,
-      ]
-        .filter(Boolean)
-        .join("\n\n");
+      assertNotQueued(state, id);
+      return begin(state, { id, owner, agent, reason: correction, replaceMissing }, runId);
     });
   }
 
@@ -395,6 +570,7 @@ export class Board {
   verify(id: string, runId: string, evidence: string): void {
     this.change((state) => {
       const task = find(state, id);
+      assertNotQueued(state, id);
       const attempt = latest(task);
       if (attempt?.status !== "awaiting review") {
         throw new Error(`${id} is ${statusOf(state, task)}, not awaiting review`);
@@ -414,7 +590,8 @@ export class Board {
       const notes = [
         attempt && `${attempt.owner}, run ${attempt.runId}`,
         attempt?.reportIssue && `report ${attempt.reportIssue}`,
-        open.length > 0 && `waiting for ${open.join(", ")}`,
+        this.queueNote(task.id),
+        open.length > 0 && !ticketFor(this.state, task.id) && `waiting for ${open.join(", ")}`,
       ].filter(Boolean);
       return `${task.id} [${statusOf(this.state, task)}] ${task.title}${notes.length ? ` (${notes.join("; ")})` : ""}`;
     });
@@ -465,7 +642,15 @@ export class Board {
     });
   }
 
+  private queueNote(id: string): string | undefined {
+    const index = this.state.queue?.findIndex((t) => t.id === id) ?? -1;
+    if (index < 0) return;
+    const { owner, agent } = this.state.queue![index]!;
+    return `queued #${index + 1} for ${owner} (${agent}), ${this.blocked(id) ?? "can start"}`;
+  }
+
   private detail(task: Task): string {
+    const queued = this.queueNote(task.id);
     const attempts = task.attempts.map((a, i) => {
       const lines = [`Attempt ${i + 1} [${a.status}] ${a.owner} (${a.agent}), run ${a.runId}`];
       if (a.correction) lines.push(`Correction: ${a.correction}`);
@@ -485,6 +670,7 @@ export class Board {
     return [
       [
         `${task.id} [${statusOf(this.state, task)}] ${task.title}`,
+        queued && `Queue: ${queued}`,
         task.depends.length > 0 && `Depends on: ${task.depends.join(", ")}`,
         task.files.length > 0 && `Files: ${task.files.join(", ")}`,
         `Checks:\n${bullets(task.checks)}`,
@@ -495,13 +681,49 @@ export class Board {
     ].join("\n\n");
   }
 
-  /** Apply `fn` to a copy and only adopt it once it's saved. */
+  /** The file's text, or undefined when there is none. */
+  private read(): string | undefined {
+    try {
+      return readFileSync(this.path, "utf8");
+    } catch (e: any) {
+      if (e?.code === "ENOENT") return undefined;
+      throw new Error(`Cannot read task board ${this.path}: ${e?.message ?? e}`);
+    }
+  }
+
+  /** Apply `fn` to a copy and only adopt it once it's saved. Refuses when the file isn't the one this board knows. */
   private change<T>(fn: (state: BoardState) => T): T {
-    const next = structuredClone(this.state);
-    const result = fn(next);
-    writeJsonAtomic(this.path, next);
-    // Cloned so a caller changing its report later can't change the board.
-    this.state = structuredClone(next);
-    return result;
+    return this.locked(() => {
+      if (this.read() !== this.saved) {
+        throw new Error(`Task board ${this.path} was changed by another pi session. Reload before changing it here.`);
+      }
+      const next = structuredClone(this.state);
+      const result = fn(next);
+      writeJsonAtomic(this.path, next);
+      this.saved = JSON.stringify(next, null, 2); // as writeJsonAtomic writes it
+      // Cloned so a caller changing its report later can't change the board.
+      this.state = structuredClone(next);
+      return result;
+    });
+  }
+
+  /** Never breaks an existing lock: a crash leaves it behind for the user to judge. */
+  private locked<T>(fn: () => T): T {
+    const lock = `${this.path}.lock`;
+    mkdirSync(dirname(lock), { recursive: true });
+    try {
+      closeSync(openSync(lock, "wx"));
+    } catch (e: any) {
+      if (e?.code !== "EEXIST") throw e;
+      throw new Error(`Task board is locked by another pi session. If none is running, remove ${lock}`);
+    }
+    try {
+      return fn();
+    } finally {
+      // The change is already decided. A lock that stays behind stops the next one.
+      try {
+        unlinkSync(lock);
+      } catch {}
+    }
   }
 }
