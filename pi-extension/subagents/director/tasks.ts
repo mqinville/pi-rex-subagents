@@ -302,11 +302,19 @@ export class Board {
 
   /**
    * Record a new attempt and return the worker's brief. A retry needs a
-   * correction and the same worker. Only after a failed launch or a lost run
-   * can another worker take over; the caller checks that the old one can't be
-   * resumed.
+   * correction and the same worker. Another worker can only take over after a
+   * failed launch or a lost run, or with `replaceMissing`, which also covers a
+   * new worker under the old name. The caller checks that the old one can't
+   * be resumed.
    */
-  start(id: string, owner: string, agent: string, runId: string, correction?: string): string {
+  start(
+    id: string,
+    owner: string,
+    agent: string,
+    runId: string,
+    correction?: string,
+    replaceMissing = false,
+  ): string {
     return this.change((state) => {
       const task = find(state, id);
       const attempt: Attempt = {
@@ -323,9 +331,9 @@ export class Board {
       }
       if (previous) {
         if (!reason) throw new Error(`${id} was already attempted: give a correction saying what to fix`);
-        reassigned = previous.owner !== attempt.owner || previous.agent !== attempt.agent;
+        reassigned = replaceMissing || previous.owner !== attempt.owner || previous.agent !== attempt.agent;
         const gone = previous.status === "failed" && LOST_OUTCOMES.includes(previous.outcome ?? "");
-        if (reassigned && !gone) {
+        if (reassigned && !gone && !replaceMissing) {
           throw new Error(`Corrections to ${id} must go to the same worker: ${previous.owner} (${previous.agent})`);
         }
         attempt.correction = reason;
@@ -426,6 +434,24 @@ export class Board {
   current(id: string): { owner: string; agent: string; runId: string } | undefined {
     const attempt = latest(find(this.state, id));
     return attempt && { owner: attempt.owner, agent: attempt.agent, runId: attempt.runId };
+  }
+
+  /** Whether `name` is the worker of any task's newest attempt, verified ones included. */
+  owns(name: string): boolean {
+    return this.state.tasks.some((t) => latest(t)?.owner === name);
+  }
+
+  /**
+   * The newest run in which the task's current worker really started, to match
+   * against the session registry. Undefined when there is no session to resume;
+   * an earlier worker's run is never returned.
+   */
+  workerRun(id: string): string | undefined {
+    const { attempts } = find(this.state, id);
+    const worker = attempts.at(-1);
+    return attempts.findLast(
+      (a) => a.owner === worker?.owner && a.agent === worker.agent && a.outcome !== "launch failed",
+    )?.runId;
   }
 
   /** Run IDs that haven't finished. */

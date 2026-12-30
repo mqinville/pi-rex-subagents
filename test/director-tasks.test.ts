@@ -207,6 +207,68 @@ describe("task board", () => {
     }
   });
 
+  it("replaces a missing worker on any correction, with a reason", () => {
+    for (const [i, prepare] of [
+      (id: string) => board.finish(`r${id}`, "completed", "", report(id)),
+      (id: string) => board.finish(`r${id}`, "failed", ""),
+      (id: string) => {
+        board.finish(`r${id}`, "completed", "", report(id));
+        board.verify(id, `r${id}`, "ok");
+        assert.throws(() => board.start(id, "New", "worker", "n", "gone", true), /already verified/);
+        board.reopen(id, "wrong");
+      },
+    ].entries()) {
+      const id = add(`task ${i}`);
+      board.start(id, `old${i}`, "worker", `r${id}`);
+      assert.throws(() => board.start(id, "New", "worker", "n", "gone", true), /already running/);
+      prepare(id);
+      assert.throws(() => board.start(id, `new${i}`, "worker", `n${id}`, "gone"), /same worker/);
+      assert.throws(() => board.start(id, `new${i}`, "worker", `n${id}`, " ", true), /give a correction/);
+      assert.match(board.start(id, `new${i}`, "worker", `n${id}`, "session deleted", true), /Taking over[^]*session deleted/);
+      assert.equal(board.owns(`old${i}`), false);
+      assert.equal(board.owns(`new${i}`), true);
+    }
+    // A fresh worker under the old name also has to be told it's taking over.
+    board.finish("nT1", "completed", "", report("T1"));
+    assert.match(board.start("T1", "new0", "worker", "again", "session deleted", true), /Taking over/);
+  });
+
+  it("knows which workers it manages", () => {
+    add("A");
+    assert.equal(board.owns("Ann"), false);
+    board.start("T1", "Ann", "worker", "r1");
+    assert.equal(board.owns("Ann"), true);
+    board.finish("r1", "completed", "", report("T1"));
+    board.verify("T1", "r1", "ok");
+    board = new Board(dir);
+    assert.equal(board.owns("Ann"), true);
+    assert.equal(board.owns("Bob"), false);
+  });
+
+  it("finds the worker's last real run past corrections that failed to launch", () => {
+    add("A");
+    assert.equal(board.workerRun("T1"), undefined);
+    board.start("T1", "Ann", "worker", "r1");
+    assert.equal(board.workerRun("T1"), "r1");
+    board.finish("r1", "completed", "", report("T1"));
+    for (const run of ["r2", "r3"]) {
+      board.start("T1", "Ann", "worker", run, "fix it");
+      board.finish(run, "launch failed", "");
+      board = new Board(dir);
+      assert.equal(board.current("T1")?.runId, run);
+      assert.equal(board.workerRun("T1"), "r1");
+    }
+    board.start("T1", "Ann", "worker", "r4", "fix it");
+    board.finish("r4", "failed", "");
+    assert.equal(board.workerRun("T1"), "r4");
+
+    // A replacement that never launched has no session; the old worker's run isn't its own.
+    board.start("T1", "Bob", "worker", "r5", "Ann is gone", true);
+    board.finish("r5", "launch failed", "");
+    assert.equal(board.workerRun("T1"), undefined);
+    assert.throws(() => board.workerRun("T9"), /Unknown task/);
+  });
+
   it("keeps running tasks off each other's files and workers", () => {
     add("dir", { files: ["src/ui/"] });
     board.start("T1", "Ann", "worker", "r1");
