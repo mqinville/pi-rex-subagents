@@ -19,12 +19,15 @@ This is a Rex-only port of [pi-interactive-subagents](https://github.com/amosblo
 - **Panes are tracked by full block ID.** Each pane is labelled with the sub-agent's name, but the label is only for display. You can pop a single sub-agent out of the layer and it keeps working.
 - **Finishing.** On success the result is collected and the pane closes. On failure (nonzero exit, or a provider error after retries) the failure is reported and the pane stays open so you can read it. The widget marks it failed, and `/subagents-clear` closes failed panes. A failed sub-agent counts as finished and never blocks its parent. Closing a pane by hand reports that sub-agent as **cancelled**.
 - **Exit detection** uses `rex wait` on the block. The launch script also writes its exit code to a sidecar file, so the result survives even when nobody was watching.
-- **/reload and pi restarts.** The main session persists its running sub-agents (block, layer, session file, start time, activity file) under its session ID. On shutdown it stops watching but leaves them running. On the next `session_start` it reattaches: widget, steering, questions and results all come back. A result that arrived while pi was away is delivered exactly once. After `/reload` it can start a turn; after a restart it is shown without starting one. If a block is gone and no exit was recorded, the sub-agent is reported as **lost** and stays resumable by name. Sub-agents that spawn children still close those children when they exit.
+- **/reload and pi restarts.** The main session persists its running sub-agents (block, layer, session file, start time, activity file) under its session ID. On shutdown it stops watching but leaves them running. On the next `session_start` it reattaches: widget, steering, questions and results all come back. Results that arrived while pi was away are collected on reattachment. Director results additionally use a durable inbox; ordinary results are best-effort if pi crashes during delivery. After `/reload` it can start a turn; after a restart it is shown without starting one. If a block is gone and no exit was recorded, the sub-agent is reported as **lost** and stays resumable by name. Sub-agents that spawn children still close those children when they exit.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
+| `/heswiredin [directive]` | Toggle director mode, or enable it and submit a directive |
+| `/heswiredin on` / `/heswiredin off` | Explicitly enter or leave director mode |
+| `/heswiredin status` / `/heswiredin tasks` | Inspect the mode and tool selection, or show the task board |
 | `/subagent <agent> [task]` | Spawn a sub-agent directly |
 | `/subagents-view minimize` | Minimize the sub-agent layer (programs keep running) |
 | `/subagents-view restore` | Bring it back |
@@ -34,6 +37,24 @@ This is a Rex-only port of [pi-interactive-subagents](https://github.com/amosblo
 | `/subagent-focus <name>` | Restore the layer if it is minimized, then focus that sub-agent (autocompletes running names) |
 | `/subagent-focus` or `Ctrl+Alt+S` | Move into the Subagents box (see below) |
 | `/subagents-clear` | Close the panes of failed sub-agents |
+
+### Director mode
+
+```text
+/heswiredin Update the API and client in parallel. Assign separate file owners, then have a third worker run integration tests once both changes are verified.
+/heswiredin tasks
+/heswiredin off
+```
+
+Use a persistent main pi session in Rex. Switch modes while the parent is idle and has no messages queued. `WIRED IN` in the footer shows live task counts; the Subagents box still shows the actual workers. You can chat, change requirements, answer questions and use the panes as usual. A directive while already on starts another request. Switching off restores the previous active tool set, not a preset.
+
+The director can `read`, coordinate workers, manage tasks and ask questions. The extension limits active tools **and** blocks other tool calls at execution time, including nested calls. It does not grant previously disabled worker tools. This is a division of responsibilities, not a sandbox: workers retain their own profiles and permissions. Parent-only review extensions do not automatically run in workers. File declarations catch overlaps between running assignments; they do not isolate checkouts or lock files.
+
+- **Tasks:** the director sets a shared brief, creates tasks with acceptance checks and dependencies, then assigns ready tasks to named workers. Only verified prerequisites count. The director chooses when to dispatch; there is no queue, scheduler or automatic spending limit.
+- **Review:** each assignment asks for a final JSON report with the task ID, summary, paths, checks and blockers. A successful process exit means *awaiting review*, even if the report is missing or invalid. The director reads relevant files, requests independent checks as needed and records evidence for a specific run. Verification is a judgment, not user approval or proof that a test ran.
+- **Corrections:** the director can send the work back to the original session. Each retry gets a fresh run ID; stale results cannot verify a newer attempt. Reopening verified work invalidates dependent reviews. If a session cannot be resumed, inspect partial work before assigning a new owner with a reason.
+- **Leaving:** disabling the mode does not stop workers or erase tasks. Director-owned results remain visible without waking the unrestricted parent. Existing unrelated workers retain their normal behavior. Re-enter to continue.
+- **Recovery:** mode and previous tools follow the pi session branch; forks start off. The board and workers belong to the parent session, not a transcript branch: `/tree` does not undo real work. `artifacts/<sessionId>/director-tasks.json` and `director-results/` hold the board and pending results. After `/reload` or resume, inspect `/heswiredin tasks` if a dispatch was interrupted. A moved board must be managed from its original workspace. Use one parent process per session.
 
 ### Selecting in the Subagents box
 
@@ -52,6 +73,7 @@ The mouse works in pi's fullscreen mode. In regular mode the terminal keeps mous
 
 | Tool | Description |
 | --- | --- |
+| `director_task` | *(director mode only)* `brief`, `create`, `show`, `update`, `assign`, `correct`, `verify`, `reopen`. Assign and correct launch asynchronously. |
 | `subagent` | Spawn a sub-agent in its own Rex pane (async) |
 | `subagent_message` | Message a sub-agent by name. Steers it if it is running, resumes its session if it has finished |
 | `subagent_interrupt` | Cancel a running sub-agent's current turn by name, including a stuck tool call, keeping its session and pane. Optional new instructions are sent once the stop is confirmed |
