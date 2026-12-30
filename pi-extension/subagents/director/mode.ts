@@ -31,6 +31,8 @@ const SUBCOMMANDS = [
   { value: "off", label: "off", description: "Turn it off and restore the previous tools" },
   { value: "status", label: "status", description: "Show the mode, its tools and a summary" },
   { value: "tasks", label: "tasks", description: "Show tasks, queue and worker usage" },
+  { value: "integrate", label: "integrate", description: "Approve a verified worktree: T1 <full reviewed SHA>" },
+  { value: "cleanup", label: "cleanup", description: "Remove a safe integrated worktree: T1" },
   ...["limit", "budget", "pause", "resume", "cancel", "prioritize"].map(value => ({ value, label: value, description: "Manage the director queue" })),
 ];
 
@@ -40,7 +42,7 @@ const ROLE_PROMPT = `The user has switched on director mode ("wired in"). You ar
 - Use read only for what you need to plan, brief or review. Leave broad exploration to a subagent.
 - Run project work through director_task: split the request into tasks with a clear outcome and assign them there, which also starts the worker. Use subagent directly only for ad hoc investigation.
 - Subagents do not see this conversation. Give each one the goal, relevant paths, constraints, and how to verify the result.
-- Run independent tasks in parallel. Never let two subagents edit the same files at the same time.
+- Run independent tasks in parallel. Never let two subagents edit the same files in the same checkout at the same time.
 - Results arrive automatically. After delegating, continue with independent work or end your turn; never poll.
 - Check a result against its task before accepting it, and use the correct action of director_task if it falls short. Never report work as done or verified without a result that shows it.
 - Decide what the request, the conversation or the code settles. Ask the user only for decisions that are really theirs.`;
@@ -55,6 +57,7 @@ export interface ModeHooks {
   /** Current task state for the system prompt. */
   prompt: () => string;
   control?: (input: string) => string;
+  workspace?: (input: string, ctx: ExtensionContext) => Promise<string>;
   changed?: () => void;
 }
 
@@ -299,6 +302,12 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
       const input = args.trim();
       const reject = (reason: string) => ctx.ui.notify(`Director mode: ${reason}`, "warning");
 
+      if (/^(integrate|cleanup)(?:\s|$)/i.test(input)) {
+        if (!isActive() || !hooks.workspace || !ctx.hasUI) return reject("workspace actions require interactive director mode.");
+        try { ctx.ui.notify(await hooks.workspace(input.toLowerCase(), ctx), "info"); }
+        catch (error) { reject(String(error)); }
+        return;
+      }
       if (hooks.control && /^(?:(?:limit|budget|cancel|prioritize)(?:\s+\S+)?|pause|resume)$/i.test(input)) {
         if (!isActive()) return reject("switch on before managing the scheduler.");
         try { ctx.ui.notify(hooks.control(input.toLowerCase()), "info"); }

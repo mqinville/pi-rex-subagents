@@ -11,6 +11,8 @@ import { closeSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:f
 import { dirname, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { writeJsonAtomic } from "../state.ts";
+import type { Plan } from "./integration.ts";
+import { checkParent, git, requireClean, validateWorkspace, type Workspace } from "./worktree.ts";
 import type { Report } from "./reports.ts";
 
 export type { Report } from "./reports.ts";
@@ -22,6 +24,16 @@ const ATTEMPT_STATUSES = ["running", "awaiting review", "needs correction", "ver
 const LOST_OUTCOMES = ["launch failed", "lost"];
 
 interface Attempt {
+  isolated?: boolean;
+  workspace?: Workspace;
+  reviewed?: string;
+  /** Explicit clean shared prerequisite checkpoint. */
+  checkpoint?: string;
+  /** Durable intent before the integration worker starts. Never replayed. */
+  approval?: Plan;
+  integrated?: string;
+  conflict?: string;
+  cleaned?: boolean;
   runId: string;
   owner: string;
   agent: string;
@@ -51,6 +63,7 @@ interface Task {
 
 /** An authorized launch waiting for its turn. Holds what `start` needs, except the run ID. */
 export interface Ticket {
+  isolated?: boolean;
   /** Task ID. A task is queued at most once. */
   id: string;
   owner: string;
@@ -105,6 +118,8 @@ function isReport(v: unknown): v is Report {
   );
 }
 
+const oid = (v: unknown) => typeof v === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
+
 function isAttempt(v: unknown, index: number, all: unknown[]): boolean {
   if (!isObject(v) || !isText(v.runId) || !isText(v.owner) || !isText(v.agent)) return false;
   if (!(ATTEMPT_STATUSES as readonly unknown[]).includes(v.status)) return false;
@@ -114,6 +129,20 @@ function isAttempt(v: unknown, index: number, all: unknown[]): boolean {
   if (v.status === "verified" && !isText(v.evidence)) return false;
   if (v.status === "needs correction" && !isText(v.invalidated)) return false;
   if (v.report !== undefined && !isReport(v.report)) return false;
+  if (v.isolated !== undefined && typeof v.isolated !== "boolean") return false;
+  if (v.checkpoint !== undefined && (!oid(v.checkpoint) || v.isolated)) return false;
+  if (v.workspace !== undefined) {
+    const w = v.workspace;
+    if (!v.isolated || !isObject(w) || !oid(w.base) || w.owner !== v.owner ||
+        ![w.id, w.session, w.run, w.parent, w.path, w.common].every(isText)) return false;
+  } else if (v.isolated && !["running", "failed"].includes(String(v.status))) return false;
+  if (v.reviewed !== undefined && (!v.workspace || !oid(v.reviewed))) return false;
+  if (v.isolated && v.status === "verified" && !v.reviewed) return false;
+  if (v.approval !== undefined && (!isObject(v.approval) || !v.reviewed || v.approval.head !== v.reviewed ||
+      !oid(v.approval.tree) || !oid(v.approval.target) || !oid(v.approval.parent) || !isText(v.approval.branch))) return false;
+  if (v.integrated !== undefined && (!isObject(v.approval) || v.integrated !== v.approval.target)) return false;
+  if (v.cleaned !== undefined && (!v.integrated || v.cleaned !== true)) return false;
+  if (!isOptionalString(v.conflict)) return false;
   return [v.outcome, v.summary, v.reportIssue, v.evidence, v.invalidated].every(isOptionalString);
 }
 
@@ -127,7 +156,7 @@ function isTask(v: unknown, index: number): boolean {
     isStrings(v.files) &&
     isStrings(v.depends) &&
     Array.isArray(v.attempts) &&
-    v.attempts.every(isAttempt)
+    v.attempts.every(isAttempt) && v.attempts.every((a: Attempt) => !a.workspace || a.workspace.task === v.id)
   );
 }
 
@@ -136,7 +165,8 @@ const hasOnly = (v: object, keys: string[]) => Object.keys(v).every((k) => keys.
 function isTicket(v: unknown): v is Ticket {
   return (
     isObject(v) &&
-    hasOnly(v, ["id", "owner", "agent", "reason", "replaceMissing", "resume", "profile", "authorization"]) &&
+    hasOnly(v, ["id", "owner", "agent", "reason", "replaceMissing", "resume", "profile", "authorization", "isolated"]) &&
+    (v.isolated === undefined || typeof v.isolated === "boolean") &&
     (v.authorization === undefined || isText(v.authorization)) &&
     [v.id, v.owner, v.agent, v.profile].every(isText) &&
     (v.reason === undefined || isText(v.reason)) &&
@@ -180,7 +210,7 @@ function isBoardState(v: unknown): v is BoardState {
   assertDependencies(tasks);
   assertQueue(v as unknown as BoardState);
   // Work only starts on verified dependencies, and stops counting when one is reopened.
-  const verified = new Set(tasks.filter(isVerified).map((t) => t.id));
+  const verified = new Set(tasks.filter(available).map((t) => t.id));
   return tasks.every((t) => {
     const status = latest(t)?.status;
     const relies = status === "running" || status === "awaiting review" || status === "verified";
@@ -249,7 +279,10 @@ function overlaps(a: string, b: string): boolean {
 // ── Board ───────────────────────────────────────────────────────────────────
 
 const latest = (task: Task): Attempt | undefined => task.attempts.at(-1);
-const isVerified = (task: Task) => latest(task)?.status === "verified";
+function available(task: Task) {
+  const a = latest(task);
+  return a?.status === "verified" && (!a.isolated || !!a.integrated);
+}
 const bullets = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
 
 function find(state: BoardState, id: string): Task {
@@ -258,7 +291,7 @@ function find(state: BoardState, id: string): Task {
   return task;
 }
 
-const openDependencies = (state: BoardState, task: Task) => task.depends.filter((id) => !isVerified(find(state, id)));
+const openDependencies = (state: BoardState, task: Task) => task.depends.filter((id) => !available(find(state, id)));
 
 /** Every task that depends on `id`, directly or not. */
 function dependents(state: BoardState, id: string): Task[] {
@@ -269,6 +302,16 @@ function dependents(state: BoardState, id: string): Task[] {
   }
   found.delete(id);
   return state.tasks.filter((t) => found.has(t.id));
+}
+
+const pendingIntegration = (a?: Attempt) => !!a?.approval && !a.integrated;
+
+function workspaceNote(a: Attempt): string {
+  if (!a.isolated) return "";
+  const label = a.cleaned ? "cleaned" : a.integrated ? `integrated ${a.integrated}; cleanup requires safety checks`
+    : pendingIntegration(a) ? "integration uncertain; reconcile with integrate" : a.conflict ||
+      (a.status === "verified" ? "awaiting user integration" : a.reviewed ? "reviewed" : "");
+  return ["isolated", a.workspace?.path, label, a.reviewed].filter(Boolean).join(" · ");
 }
 
 function invalidate(attempt: Attempt, reason: string): void {
@@ -295,19 +338,45 @@ function dequeue(state: BoardState, id: string): Ticket {
 }
 
 /** What currently keeps a task from starting. Other tasks can clear it, so it doesn't stop queueing. */
-function blockerOf(state: BoardState, task: Task, owner?: string): string | undefined {
+function blockerOf(state: BoardState, task: Task, launch?: Partial<Ticket>): string | undefined {
+  const owner = launch?.owner;
   const open = openDependencies(state, task);
+  const waiting = open.filter(id => latest(find(state, id))?.status === "verified");
+  if (waiting.length) return `${task.id} awaits integration of ${waiting.join(", ")}`;
   if (open.length > 0) return `${task.id} is blocked by unverified ${open.join(", ")}`;
   for (const other of state.tasks) {
     const active = latest(other);
     if (other === task || active?.status !== "running") continue;
     if (active.owner === owner) return `${owner} is still running ${other.id}`;
+    if (active.isolated || launch?.isolated) continue;
     const shared = task.files.filter((f) => other.files.some((o) => overlaps(f, o)));
     if (shared.length > 0) return `${task.id} overlaps files of running ${other.id}: ${shared.join(", ")}`;
   }
+  // Verification is logical; availability is physical. Recheck at take(), not
+  // only at enqueue, including ancestors hidden behind shared intermediates.
+  const deps = new Set(task.depends);
+  const previous = latest(task);
+  const reused = launch?.isolated && !launch.replaceMissing && previous?.workspace;
+  for (const id of deps) {
+    const dep = find(state, id);
+    for (const ancestor of dep.depends) deps.add(ancestor);
+    const a = latest(dep)!;
+    if (!a.isolated && !launch?.isolated) continue;
+    const revision = a.integrated ?? a.checkpoint;
+    if (!revision) return `${id} needs verification with checkpoint:true at a clean shared HEAD before isolated use`;
+    try {
+      if (a.workspace) checkParent(a.workspace);
+      if (reused) validateWorkspace(reused);
+      const cwd = reused ? reused.path : state.workspace!;
+      requireClean(cwd, false);
+      git(cwd, "merge-base", "--is-ancestor", revision, "HEAD");
+    } catch {
+      return `${task.id} requires a clean checkout containing ${id} at ${revision}; inspect the checkout or assign a fresh isolated task`;
+    }
+  }
 }
 
-type Launch = Pick<Ticket, "id" | "owner" | "agent" | "reason" | "replaceMissing"> & { resume?: boolean };
+type Launch = Pick<Ticket, "isolated" | "id" | "owner" | "agent" | "reason" | "replaceMissing"> & { resume?: boolean };
 
 /** Check everything about a launch that doesn't depend on other tasks, and write the worker's brief. */
 function prepare(state: BoardState, launch: Launch): string {
@@ -321,6 +390,9 @@ function prepare(state: BoardState, launch: Launch): string {
     throw new Error(`${task.id} is already ${previous.status}`);
   }
   if (previous) {
+    if (launch.resume && !!previous.isolated !== !!launch.isolated) throw new Error("Cannot change workspace on resume");
+    if (previous.isolated && !launch.isolated) throw new Error("An isolated task cannot fall back to shared execution");
+    if (previous.cleaned && !launch.replaceMissing) throw new Error("Workspace cleaned; assign a new isolated worker with a reason");
     if (!reason) throw new Error(`${task.id} was already attempted: give a correction saying what to fix`);
     reassigned = launch.replaceMissing || previous.owner !== owner || previous.agent !== agent;
     const gone = previous.status === "failed" && LOST_OUTCOMES.includes(previous.outcome ?? "");
@@ -335,6 +407,7 @@ function prepare(state: BoardState, launch: Launch): string {
   }
   return [
     `# Task ${task.id}: ${task.title}`,
+    launch.isolated && "Isolated detached Git worktree. Only committed HEAD was copied at creation. Stay here; do not switch branches, edit other checkouts or integrate. Commit intended changes locally before reporting; include test evidence.",
     reason &&
       (reassigned
         ? `## Taking over\nAn earlier worker's run ended as "${previous?.outcome}" and may have left partial changes:\n${reason}`
@@ -360,7 +433,12 @@ function begin(state: BoardState, launch: Launch, runId: string): string {
   if (latest(task)) attempt.correction = text(launch.reason ?? "", "Correction");
   const used = state.tasks.find((t) => t.attempts.some((a) => a.runId === attempt.runId));
   if (used) throw new Error(`Run ${attempt.runId} was already used for ${used.id}`);
-  const blocker = blockerOf(state, task, attempt.owner);
+  const blocker = blockerOf(state, task, launch);
+  if (launch.isolated) {
+    attempt.isolated = true;
+    const previous = latest(task);
+    if (!launch.replaceMissing && previous?.workspace && previous.owner === attempt.owner) attempt.workspace = previous.workspace;
+  }
   if (blocker) throw new Error(blocker);
   task.attempts.push(attempt);
   return prompt;
@@ -468,8 +546,8 @@ export class Board {
   }
 
   /** Why a task can't start right now: open dependencies, overlapping files or, when queued, a busy owner. */
-  blocked(id: string): string | undefined {
-    return blockerOf(this.state, find(this.state, id), ticketFor(this.state, id)?.owner);
+  blocked(id: string, ticket = ticketFor(this.state, id)): string | undefined {
+    return blockerOf(this.state, find(this.state, id), ticket);
   }
 
   /** The exact prompt the ticket would start with, even while it's blocked. Changes nothing. */
@@ -526,6 +604,7 @@ export class Board {
       if (attempt?.status !== "verified") throw new Error(`${id} is ${statusOf(state, task)}, not verified`);
       const why = text(reason, "Reason");
       const downstream = dependents(state, id);
+      if ([task, ...downstream].some(t => pendingIntegration(latest(t)))) throw new Error("Reconcile the pending integration before reopening");
       const running = downstream.filter((t) => latest(t)?.status === "running").map((t) => t.id);
       if (running.length > 0) throw new Error(`${id} can't be reopened while ${running.join(", ")} is running on it`);
       invalidate(attempt, why);
@@ -577,7 +656,7 @@ export class Board {
   }
 
   /** Accept the reviewed run. `runId` must be the newest attempt, so a stale review can't pass a newer one. */
-  verify(id: string, runId: string, evidence: string): void {
+  verify(id: string, runId: string, evidence: string, checkpoint = false): void {
     this.change((state) => {
       const task = find(state, id);
       assertNotQueued(state, id);
@@ -586,8 +665,75 @@ export class Board {
         throw new Error(`${id} is ${statusOf(state, task)}, not awaiting review`);
       }
       if (attempt.runId !== runId) throw new Error(`Run ${runId} is not the latest attempt of ${id} (${attempt.runId})`);
+      if (attempt.isolated) {
+        if (!attempt.workspace || !attempt.reviewed) throw new Error("Use review on the clean, committed workspace before verifying");
+        validateWorkspace(attempt.workspace);
+        requireClean(attempt.workspace.path, false);
+        if (git(attempt.workspace.path, "rev-parse", "HEAD") !== attempt.reviewed) throw new Error("Workspace changed; review again");
+      } else if (checkpoint) {
+        requireClean(state.workspace!, false);
+        attempt.checkpoint = git(state.workspace!, "rev-parse", "--verify", "HEAD");
+      }
       attempt.evidence = text(evidence, "Evidence");
       attempt.status = "verified";
+    });
+  }
+
+  attempt(id: string) { return structuredClone(latest(find(this.state, id))); }
+
+  overlaps(id: string, paths: string[]) {
+    return this.state.tasks.filter(t => t.id !== id && latest(t) &&
+      t.files.some(f => paths.some(path => overlaps(f, path)))).map(t => t.id);
+  }
+
+  get uncertain() {
+    return this.state.tasks.find(t => pendingIntegration(latest(t)))?.id;
+  }
+
+  /** Compare the complete attempt, including the reviewed revision, after a dialog or Git operation. */
+  private transition(id: string, expected: Attempt, fn: (a: Attempt) => void) {
+    this.change(state => {
+      const a = latest(find(state, id));
+      if (!a || !isDeepStrictEqual(a, expected)) throw new Error(`${id} changed; inspect the current attempt`);
+      fn(a);
+    });
+  }
+
+  bindWorkspace(id: string, run: string, workspace: Workspace) {
+    const a = this.attempt(id);
+    if (!a?.isolated || a.status !== "running" || a.runId !== run || a.workspace ||
+        workspace.task !== id || workspace.owner !== a.owner || workspace.run !== run) throw new Error("Wrong workspace assignment");
+    this.transition(id, a, current => { current.workspace = workspace; });
+  }
+
+  review(id: string, expected: Attempt, head?: string) {
+    if (expected.status !== "awaiting review" || !expected.workspace) throw new Error("Not awaiting workspace review");
+    this.transition(id, expected, a => {
+      if (head) a.reviewed = head;
+      else delete a.reviewed;
+    });
+  }
+
+  approve(id: string, expected: Attempt, plan: Plan) {
+    if (this.uncertain || expected.status !== "verified" || expected.approval || !expected.workspace ||
+        expected.reviewed !== plan.head) throw new Error("Not eligible for integration");
+    this.transition(id, expected, a => { a.approval = plan; delete a.conflict; });
+  }
+
+  integrationResult(id: string, expected: Attempt, failure?: string) {
+    this.transition(id, expected, a => {
+      if (a.status !== "verified" || !a.workspace || a.integrated) throw new Error("Not awaiting integration");
+      if (failure) { a.conflict = failure; delete a.approval; }
+      else if (a.approval) a.integrated = a.approval.target;
+      else throw new Error("No approval");
+    });
+  }
+
+  cleanup(id: string, expected: Attempt, remove: () => void) {
+    this.transition(id, expected, a => {
+      if (a.status !== "verified" || !a.integrated || a.cleaned) throw new Error("Not eligible for cleanup");
+      remove(); // Under the board lock. An interrupted write never authorizes removal of a replacement.
+      a.cleaned = true;
     });
   }
 
@@ -599,6 +745,7 @@ export class Board {
       const open = openDependencies(this.state, task);
       const notes = [
         attempt && `${attempt.owner}, run ${attempt.runId}`,
+        attempt && workspaceNote(attempt),
         attempt?.reportIssue && `report ${attempt.reportIssue}`,
         this.queueNote(task.id),
         open.length > 0 && !ticketFor(this.state, task.id) && `waiting for ${open.join(", ")}`,
@@ -663,13 +810,16 @@ export class Board {
     const index = this.state.queue?.findIndex((t) => t.id === id) ?? -1;
     if (index < 0) return;
     const { owner, agent } = this.state.queue![index]!;
-    return `queued #${index + 1} for ${owner} (${agent}), ${this.blocked(id) ?? "can start"}`;
+    return `queued #${index + 1} for ${owner} (${agent}${this.state.queue![index].isolated ? ", isolated" : ""}), ${this.blocked(id) ?? "can start"}`;
   }
 
   private detail(task: Task): string {
     const queued = this.queueNote(task.id);
     const attempts = task.attempts.map((a, i) => {
       const lines = [`Attempt ${i + 1} [${a.status}] ${a.owner} (${a.agent}), run ${a.runId}`];
+      if (a.isolated) lines.push(workspaceNote(a));
+      if (a.workspace) lines.push(`Base: ${a.workspace.base}`);
+      if (a.checkpoint) lines.push(`Shared checkpoint: ${a.checkpoint}`);
       if (a.correction) lines.push(`Correction: ${a.correction}`);
       if (a.outcome !== undefined) lines.push(`Outcome: ${a.outcome}`);
       if (a.summary) lines.push(`Result: ${a.summary}`);
