@@ -281,7 +281,18 @@ describe("director queue", { skip: !rexAvailable(), timeout: 300_000 }, () => {
     await assertShown(slotsLine(0, 1), usageLine(13), /paused: budget/i);
     assert.ok(!board().policy.paused, "a budget does not set the manual pause");
 
+  });
+
+  stage("fresh parent process restores spend and queue, then reconnects permission checks", async () => {
+    await session.restart();
+    const restored = await tasksText();
+    assert.ok(restored.includes(usageLine(13)), restored);
+    assert.match(restored, /paused: budget/i);
+    assertQueue("theta");
     await policy("budget off", (p) => p.budget == null);
+    assert.match(await tasksText(), /reconnect/i);
+    await assertNeverStarted("theta");
+    await director({ action: "show" });
     await assertRunning("theta");
     assertQueue();
     release("theta");

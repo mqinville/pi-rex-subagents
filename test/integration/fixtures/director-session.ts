@@ -91,6 +91,21 @@ export class DirectorSession {
       ].join("\n"),
     );
 
+    await this.launchParent(["--session-id", this.sessionId]);
+  }
+
+  async restart(): Promise<void> {
+    const root = join(this.agentDir, "sessions");
+    const file = readdirSync(root, { recursive: true, encoding: "utf8" }).find(f => f.endsWith(`_${this.sessionId}.jsonl`));
+    assert.ok(file, "parent transcript is on disk");
+    await this.send("/quit");
+    await waitFor(() => existsSync(this.file("parent.code")), WAIT, "parent pi to exit");
+    assert.equal(this.content("parent.code"), "0");
+    await this.launchParent(["--session", join(root, file)]);
+  }
+
+  private async launchParent(sessionArgs: string[]): Promise<void> {
+    const starts = this.probe("start").length;
     const script = this.file("parent.sh");
     writeFileSync(
       script,
@@ -110,8 +125,7 @@ export class DirectorSession {
           PROBE,
           "--model",
           "scripted/parent",
-          "--session-id",
-          this.sessionId,
+          ...sessionArgs,
         ],
         exitCodeFile: this.file("parent.code"),
         pidFile: this.file("parent.pid"),
@@ -120,7 +134,7 @@ export class DirectorSession {
     );
     this.parent = openTab(this.env, "director", ["/bin/bash", script]);
     try {
-      await waitFor(() => this.probe("start").length > 0, WAIT, "the parent pi to start");
+      await waitFor(() => this.probe("start").length > starts, WAIT, "the parent pi to start");
     } catch (error) {
       throw this.withScreen(error);
     }
