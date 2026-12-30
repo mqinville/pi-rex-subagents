@@ -184,7 +184,7 @@ describe("director worktrees", { skip: !rexAvailable(), timeout: 300_000 }, () =
       paths: ["scratch/dependent.txt"],
     });
 
-    await command("/heswiredin limit 3", /slots/);
+    await command("/heswiredin limit 2", /slots/);
     await director({ action: "assign", id: alpha, owner: "worker-alpha", agent: "director-worker", isolated: true });
     await director({ action: "queue", id: beta, owner: "worker-beta", agent: "director-worker", isolated: true });
     await director({ action: "queue", id: dependent, owner: "worker-dependent", agent: "director-worker" });
@@ -280,10 +280,16 @@ describe("director worktrees", { skip: !rexAvailable(), timeout: 300_000 }, () =
   stage("the second approval conflicts without losing either change", async () => {
     betaHead = await approve(beta, "-base", "+beta");
     betaPath = workspace(beta);
+    // Git itself agrees these two commits can't be merged.
+    assert.throws(
+      () => git(betaPath, "merge-tree", "--write-tree", "--name-only", merged, betaHead),
+      (error: any) => error.status === 1 && /CONFLICT \(content\).*shared\.txt/.test(error.stdout),
+    );
     const seen = confirms().length;
     await send(`/heswiredin integrate ${beta} ${betaHead}`);
     await waitFor(() => latest(beta).conflict, WAIT, "the conflict to be recorded");
     await session.waitIdle();
+    assert.match(latest(beta).conflict, /reviewed commit conflicts with refs\/heads\/main in: shared\.txt$/);
     assert.equal(confirms().length, seen, "a conflicting preflight asks nothing");
     assert.ok(!latest(beta).integrated);
     assertParent(merged, "alpha");
