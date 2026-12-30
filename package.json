@@ -15,7 +15,7 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node --test test/test.ts test/rex.test.ts test/ask-user.test.ts test/interrupt.test.ts test/long-tool.test.ts test/status-tool.test.ts test/usage.test.ts test/director-*.test.ts",
+    "test": "node --test test/test.ts test/rex.test.ts test/ask-user.test.ts test/interrupt.test.ts test/long-tool.test.ts test/status-tool.test.ts test/usage.test.ts test/inbox.test.ts test/director-*.test.ts",
     "test:integration": "node --test --test-concurrency=1 test/integration/*.test.ts",
     "typecheck": "tsc -p tsconfig.json"
   },

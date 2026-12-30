@@ -144,6 +144,8 @@ export interface PersistedSubagent {
   reportedToolCalls?: string[];
   /** Artifact dir of the session that spawned it (its name registry). Absent in older files. */
   registryDir?: string;
+  /** Its message inbox (inbox.ts). Absent for workers that can't acknowledge messages. */
+  inbox?: string;
 }
 
 export interface PersistedFailed {

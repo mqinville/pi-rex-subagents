@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
+import { legacyWorker } from "./legacy-worker.ts";
 
 import {
   getLeafId,
@@ -2369,7 +2370,7 @@ describe("subagent interruption", () => {
     const testApi = (subagentsModule as any).__test__;
     let sentBlock = "";
     let sentText = "";
-    const running = makeRunning();
+    const running = makeRunning(legacyWorker("a1"));
 
     const result = await testApi.steerSubagent(running, "do this\nthen that", async (blockId: string, text: string) => {
       sentBlock = blockId;
@@ -2385,7 +2386,7 @@ describe("subagent interruption", () => {
 
   it("returns an explicit error when steering delivery fails", async () => {
     const testApi = (subagentsModule as any).__test__;
-    const running = makeRunning();
+    const running = makeRunning(legacyWorker("a1"));
 
     const result = await testApi.steerSubagent(running, "hi", async () => {
       throw new Error("rex paste failed");
@@ -2419,7 +2420,7 @@ describe("subagent interruption", () => {
 
     const originalNow = Date.now;
     try {
-      runningMap.set("a1", makeRunning({ statusState: activeState }));
+      runningMap.set("a1", makeRunning({ ...legacyWorker("a1"), cli: "claude", statusState: activeState }));
       Date.now = () => 20_000;
       const result = await testApi.handleSubagentSteer(
         { name: "Worker", message: "keep going\nand also this" },
@@ -2431,8 +2432,8 @@ describe("subagent interruption", () => {
 
       assert.equal(sentBlock, "block:pane-1");
       assert.equal(sentText, "\n\nkeep going\nand also this");
-      assert.equal(result.content[0].text.includes('Message delivered to running subagent "Worker"'), true);
-      assert.deepEqual(result.details, { id: "a1", name: "Worker", status: "steered" });
+      assert.match(result.content[0].text, /Typed into the pane of running subagent "Worker", NOT confirmed/);
+      assert.deepEqual(result.details, { id: "a1", name: "Worker", status: "steered", delivery: "typed" });
       const snapshot = classifyStatus(runningMap.get("a1").statusState, 20_000);
       assert.equal(snapshot.kind, "waiting");
       assert.equal(runningMap.has("a1"), true);
@@ -2477,7 +2478,7 @@ describe("subagent interruption", () => {
 
     const originalNow = Date.now;
     try {
-      runningMap.set("a1", makeRunning({ statusState: activeState }));
+      runningMap.set("a1", makeRunning({ ...legacyWorker("a1"), cli: "claude", statusState: activeState }));
       Date.now = () => 20_000;
       const result = await testApi.handleSubagentSteer({ name: "Worker", message: "go" }, async () => {
         throw new Error("rex paste failed");

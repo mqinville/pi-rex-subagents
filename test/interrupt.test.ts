@@ -9,6 +9,7 @@ import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import { interruptSubagent, type InterruptDeps } from "../pi-extension/subagents/interrupt.ts";
 import { readSubagentActivityFile, type ActivityReadResult } from "../pi-extension/subagents/activity.ts";
 import { createStatusState } from "../pi-extension/subagents/status.ts";
+import { legacyWorker } from "./legacy-worker.ts";
 import { askingMarkerPath } from "../pi-extension/subagents/ask-user.ts";
 
 const testApi = (subagentsModule as any).__test__;
@@ -288,7 +289,7 @@ describe("handleSubagentInterrupt (name resolution, own session only)", () => {
     });
     const calls: string[][] = [];
     try {
-      running.set("a1", makeRunning());
+      running.set("a1", makeRunning(legacyWorker("a1", dir)));
       const { deps } = fakeDeps([activity("active"), activity("waiting")]);
       delete (deps as any).deliver;
       delete (deps as any).sendEscape;

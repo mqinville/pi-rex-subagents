@@ -235,8 +235,12 @@ function readMarker(admin: string): Partial<Workspace> {
   return {};
 }
 
-/** Throws unless `w` is the workspace we created, detached at its base or a descendant. */
-export function validateWorkspace(w: Workspace): void {
+/**
+ * Throws unless `w.path` is still the checkout we created, with our ownership
+ * record. Unlike validateWorkspace it accepts any HEAD, so a worker that
+ * switched branches can still be told to undo that.
+ */
+export function validateOwnership(w: Workspace): void {
   checkParent(w);
   if (dirname(w.path) !== dirname(w.parent) || w.path === w.parent) {
     throw new Error("Workspace is not next to its parent checkout");
@@ -258,6 +262,11 @@ export function validateWorkspace(w: Workspace): void {
   if (!isDeepStrictEqual(locate(w.path), [w.path, w.admin, w.common])) {
     throw new Error("Git resolves the workspace to another checkout");
   }
+}
+
+/** Throws unless `w` is the workspace we created, detached at its base or a descendant. */
+export function validateWorkspace(w: Workspace): void {
+  validateOwnership(w);
   if (maybe(() => git(w.path, "symbolic-ref", "-q", "HEAD")) !== undefined) {
     throw new Error("Workspace has a branch checked out; it must stay detached");
   }

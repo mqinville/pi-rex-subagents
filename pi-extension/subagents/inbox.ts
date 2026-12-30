@@ -1,0 +1,356 @@
+/**
+ * Acknowledged messages from a parent to one running worker process.
+ *
+ * Every run has a private directory. The parent writes a message there once;
+ * the file's extension is its state, and an atomic rename changes it:
+ *
+ *   000001-<id>.new ──worker──▶ .accepted ──worker──▶ .read
+ *                  │                     └──worker──▶ .refused-<reason>
+ *                  ├──worker──▶ .refused-<reason>
+ *                  └──parent──▶ .withdrawn
+ *
+ * - Only one side can win the rename away from `.new`, so a message is either
+ *   taken by the worker or withdrawn, even if the worker is frozen or dead.
+ * - `.accepted`: this very process checked the identity below and will put the
+ *   message in its conversation. It says nothing about the work itself.
+ * - Reading it is recorded by the message's own transcript entry, which carries
+ *   the id: no crash can separate the instruction from its receipt. `.read` only
+ *   saves the parent a look at the transcript.
+ *
+ * Nothing here is ever sent twice, and nothing falls back to the terminal.
+ * This file holds the protocol and the parent's side; inbox-worker.ts connects
+ * the worker's side to pi.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+
+export const INBOX_VERSION = 1;
+/** `customType` of the transcript entry a message becomes. */
+export const INBOX_ENTRY = "pi-subagent.message";
+export const MAX_MESSAGE_BYTES = 256 * 1024;
+/** Messages a worker has not read yet. More than this means it is not reading. */
+export const MAX_PENDING = 32;
+/** Settled messages kept per run, to recognize a repeated call. */
+const MAX_SETTLED = 50;
+
+/** Who a message is for. The worker compares every field with its own. */
+export interface InboxAddress {
+  /** Run id: new for every launch and resume, so also one launch script. */
+  run: string;
+  /** Session id of the parent that launched the run. */
+  parent: string;
+  /** The conversation: transcript file the run was launched with. */
+  session: string;
+  task: string | null;
+  /** Id of the isolated workspace, or null in a shared checkout. */
+  workspace: string | null;
+}
+
+export interface InboxMessage extends InboxAddress {
+  v: number;
+  id: string;
+  createdAt: number;
+  /** Process the parent saw serving the inbox, if it was up yet. */
+  instance?: string;
+  /** Only valid as the answer to an open `ask_question`. */
+  answer?: true;
+  text: string;
+}
+
+export type RefusalReason =
+  | "closing" | "conversation" | "workspace" | "identity" | "answered" | "malformed" | "duplicate" | "ended" | "rejected";
+
+export interface InboxFile {
+  file: string;
+  seq: number;
+  id: string;
+  state: "new" | "accepted" | "read" | "withdrawn" | "refused";
+  reason?: string;
+}
+
+const NAME = /^(\d{6})-([0-9a-f-]{36})\.(?:(new|accepted|read|withdrawn)|refused-([a-z]+))$/;
+
+export const inboxDir = (artifactDir: string, runId: string) => join(artifactDir, "subagent-inbox", runId);
+
+export function createInbox(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+}
+
+export const removeInbox = (dir: string): void => rmSync(dir, { recursive: true, force: true });
+
+/** Every message of a run, oldest first. Throws if the inbox can't be read. */
+export function listInbox(dir: string): InboxFile[] {
+  return readdirSync(dir).flatMap((file): InboxFile[] => {
+    const m = NAME.exec(file);
+    if (!m) return [];
+    return [{ file, seq: Number(m[1]), id: m[2], state: (m[3] ?? "refused") as InboxFile["state"], ...(m[4] ? { reason: m[4] } : {}) }];
+  }).sort((a, b) => a.seq - b.seq);
+}
+
+const fileName = (m: Pick<InboxFile, "seq" | "id">, state: string) => `${String(m.seq).padStart(6, "0")}-${m.id}.${state}`;
+
+/** Change a message's state. False if the other side got there first. */
+export function moveMessage(dir: string, m: InboxFile, state: string): boolean {
+  try {
+    renameSync(join(dir, m.file), join(dir, fileName(m, state)));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+export function readMessage(dir: string, file: string): InboxMessage | null {
+  try {
+    const path = join(dir, file);
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.size > MAX_MESSAGE_BYTES * 2 + 4096) return null;
+    const m = JSON.parse(readFileSync(path, "utf8"));
+    const text = (v: unknown) => typeof v === "string" && v.length > 0;
+    if (!m || m.v !== INBOX_VERSION || ![m.id, m.run, m.parent, m.session, m.text].every(text) ||
+        ![m.task, m.workspace].every((v) => v === null || text(v)) || !Number.isFinite(m.createdAt) ||
+        (m.instance !== undefined && !text(m.instance)) || (m.answer !== undefined && m.answer !== true) ||
+        Buffer.byteLength(m.text) > MAX_MESSAGE_BYTES) return null;
+    return m;
+  } catch {
+    return null;
+  }
+}
+
+// ── The worker's announcement ──
+
+/** One process incarnation: stable across /reload, different after a restart even if the PID is reused. */
+export const processInstance = () => `${process.pid}-${Math.round(performance.timeOrigin)}`;
+
+export function readHello(dir: string): { instance: string } | null {
+  try {
+    const hello = JSON.parse(readFileSync(join(dir, "hello.json"), "utf8"));
+    return hello?.v === INBOX_VERSION && typeof hello.instance === "string" ? hello : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Serve this inbox, unless another process already did: a run is one process. */
+export function claimInbox(dir: string, instance = processInstance()): boolean {
+  try {
+    writeFileSync(join(dir, "hello.json"), JSON.stringify({ v: INBOX_VERSION, instance, pid: process.pid }), { flag: "wx", mode: 0o600 });
+    return true;
+  } catch {
+    return readHello(dir)?.instance === instance;
+  }
+}
+
+/** The worker will not look at its inbox again. */
+export const closeInbox = (dir: string) => writeFileSync(join(dir, "closed"), "", { mode: 0o600 });
+
+export function inboxClosed(dir: string): boolean {
+  try {
+    return lstatSync(join(dir, "closed")).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// ── The parent's side ──
+
+/** What the parent can find out about the worker, without asking it. */
+export interface WorkerProbe {
+  /** False only if its process is proven gone. */
+  alive(): boolean | null;
+  sessionFile: string;
+}
+
+export interface Delivery {
+  id: string;
+  /**
+   * queued: saved for this run, not accepted yet (it is still starting).
+   * accepted: the intended process has it and reads it at its next turn.
+   * read: it is in the worker's conversation.
+   * failed: it was not and will not be read.
+   * uncertain: none of these can be established.
+   */
+  state: "queued" | "accepted" | "read" | "failed" | "uncertain";
+  reason?: string;
+  /** This call repeated a message already sent; nothing new was sent. */
+  repeated?: true;
+}
+
+const REASONS: Record<string, string> = {
+  closing: "it has finished and is exiting; its result is on the way, and after that the same call resumes it",
+  exited: "its process has ended; its result is on the way, and after that the same call resumes it",
+  ended: "it ended before reading it",
+  conversation: "its pane shows a different conversation now (/new, /resume or /fork)",
+  workspace: "its isolated checkout was moved or replaced",
+  identity: "the process there is not the run this was meant for",
+  answered: "its question was already answered",
+  malformed: "it could not read the message",
+  duplicate: "it already had a message with this id",
+  rejected: "pi did not take it into the conversation",
+  unresponsive: "it is running but did not accept it in time, so the message was withdrawn. It may be suspended or busy; look at its pane",
+  withdrawn: "it was withdrawn before the worker accepted it",
+  full: `it has ${MAX_PENDING} unread messages already`,
+  large: `it is longer than ${MAX_MESSAGE_BYTES / 1024} KB`,
+};
+
+export const failureText = (reason: string | undefined) => REASONS[reason ?? ""] ?? reason ?? "unknown reason";
+
+/**
+ * Whether the message with this id is in a transcript; null if that can't be
+ * told. Only a complete entry counts, and a partial one (left by a crash, maybe
+ * cut before the id) leaves it open.
+ */
+export function inTranscript(sessionFile: string, id: string): boolean | null {
+  let content: string;
+  try {
+    content = readFileSync(sessionFile, "utf8");
+  } catch {
+    return null;
+  }
+  let torn = false;
+  for (const line of content.split("\n")) {
+    if (!line.includes(id) && !line.startsWith(`{"type":"custom_message","customType":"${INBOX_ENTRY}"`)) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (entry.type === "custom_message" && entry.customType === INBOX_ENTRY && entry.details?.id === id) return true;
+    } catch {
+      torn = true;
+    }
+  }
+  return torn ? null : false;
+}
+
+/** What became of a message, from files alone. Changes nothing. */
+export function messageState(dir: string, id: string, probe: WorkerProbe): Delivery {
+  // Liveness first: a process that ends in between has written its transcript by then.
+  const alive = probe.alive();
+  let found: InboxFile | undefined;
+  try {
+    found = listInbox(dir).find((m) => m.id === id);
+  } catch {}
+  if (found?.state === "read") return { id, state: "read" };
+  if (found?.state === "withdrawn") return { id, state: "failed", reason: "withdrawn" };
+  const handedOver = found?.reason === "ended" || found?.reason === "rejected";
+  if (found?.state === "refused" && !(handedOver && inTranscript(probe.sessionFile, id))) return { id, state: "failed", reason: found.reason };
+  if (found?.state === "new" && alive !== false) return { id, state: "queued" };
+  const read = inTranscript(probe.sessionFile, id);
+  if (read) return { id, state: "read" };
+  if (found?.state === "new") return { id, state: "failed", reason: "ended" };
+  if (found?.state === "accepted" && alive !== false) return { id, state: "accepted" };
+  if (found && read === false) return { id, state: "failed", reason: "ended" };
+  return { id, state: "uncertain", reason: found ? "its transcript cannot be read" : "its inbox record is gone" };
+}
+
+/** Take back a message. If the worker was faster, says what it did with it instead. */
+export function withdrawMessage(dir: string, id: string, reason: string, probe: WorkerProbe): Delivery {
+  const m = listInbox(dir).find((f) => f.id === id);
+  if (m?.state === "new" && moveMessage(dir, m, "withdrawn")) return { id, state: "failed", reason };
+  return messageState(dir, id, probe);
+}
+
+export interface PostOptions {
+  answer?: boolean;
+  /** Whether a call that sent this id ever got its outcome. Default: yes. */
+  reported?: (id: string) => boolean;
+  /** How long a worker that is up may take to accept. */
+  acceptMs?: number;
+  /** How long to wait for one that is not up yet. Its message stays queued. */
+  startMs?: number;
+}
+
+/**
+ * Send one message to one run and wait for the worker to accept or refuse it.
+ * Calls for the same run must not overlap: their order is the message order.
+ */
+export async function postMessage(
+  dir: string, to: InboxAddress, text: string, probe: WorkerProbe, opts: PostOptions = {},
+): Promise<Delivery> {
+  const none = (reason: string): Delivery => ({ id: "", state: "failed", reason });
+  if (Buffer.byteLength(text) > MAX_MESSAGE_BYTES) return none("large");
+  const files = listInbox(dir);
+
+  // The same text again, while the first is unread or was never reported back
+  // (the call was aborted, or this parent restarted), is that same message.
+  for (const m of files.toReversed()) {
+    if (m.state === "withdrawn" || m.state === "refused") continue;
+    if (m.state === "read" && (opts.reported?.(m.id) ?? true)) continue;
+    const earlier = readMessage(dir, m.file);
+    if (earlier?.text !== text || !!earlier.answer !== !!opts.answer) continue;
+    const state = messageState(dir, m.id, probe);
+    if (state.state !== "failed") return { ...state, repeated: true };
+  }
+
+  if (inboxClosed(dir)) return none("closing");
+  if (probe.alive() === false) return none("exited");
+  const settled = files.filter((m) => m.state !== "new" && m.state !== "accepted");
+  if (files.length - settled.length >= MAX_PENDING) return none("full");
+  for (const m of settled.slice(0, -MAX_SETTLED)) unlinkSync(join(dir, m.file));
+
+  const id = randomUUID();
+  const seen = readHello(dir)?.instance;
+  const message: InboxMessage = {
+    v: INBOX_VERSION, id, createdAt: Date.now(), ...to, ...(seen ? { instance: seen } : {}), ...(opts.answer ? { answer: true } : {}), text,
+  };
+  const tmp = join(dir, `${id}.tmp`);
+  writeFileSync(tmp, JSON.stringify(message), { mode: 0o600 });
+  renameSync(tmp, join(dir, fileName({ seq: (files.at(-1)?.seq ?? 0) + 1, id }, "new")));
+
+  const started = Date.now();
+  let up = seen !== undefined;
+  let deadline = started + (up ? opts.acceptMs ?? 5000 : opts.startMs ?? 1500);
+  for (let wait = 2; ; wait = Math.min(100, wait * 1.5)) {
+    await new Promise((r) => setTimeout(r, wait));
+    // Read before looking at the file: whatever is still new after these is never taken.
+    const closed = inboxClosed(dir);
+    const gone = wait >= 100 && probe.alive() === false;
+    const now = messageState(dir, id, { ...probe, alive: () => (gone ? false : true) });
+    if (now.state !== "queued") return now;
+    if (closed || gone) return withdrawMessage(dir, id, closed ? "closing" : "exited", probe);
+    if (!up && readHello(dir)) {
+      up = true;
+      deadline = Date.now() + (opts.acceptMs ?? 5000);
+    }
+    if (Date.now() >= deadline) return up ? withdrawMessage(dir, id, "unresponsive", probe) : now;
+  }
+}
+
+export interface Unread {
+  id: string;
+  text: string;
+  state: "failed" | "uncertain";
+}
+
+/** A run is over: take back what it never accepted, and list what it never read. */
+export function settleInbox(dir: string, probe: WorkerProbe): Unread[] {
+  let files: InboxFile[];
+  try {
+    files = listInbox(dir);
+  } catch {
+    return [];
+  }
+  return files.flatMap((m): Unread[] => {
+    // A refusal at the end follows an acceptance that was reported; others were reported themselves.
+    if (m.state !== "new" && m.state !== "accepted" && !(m.state === "refused" && (m.reason === "ended" || m.reason === "rejected"))) return [];
+    const text = readMessage(dir, m.file)?.text ?? "";
+    const { state } = m.state === "new" ? withdrawMessage(dir, m.id, "ended", probe) : messageState(dir, m.id, probe);
+    if (state === "read") return [];
+    return [{ id: m.id, text, state: state === "failed" ? "failed" : "uncertain" }];
+  });
+}
+
+/** Messages waiting to be accepted or read. */
+export function pendingCount(dir: string): { queued: number; accepted: number } {
+  try {
+    const files = listInbox(dir);
+    return { queued: files.filter((m) => m.state === "new").length, accepted: files.filter((m) => m.state === "accepted").length };
+  } catch {
+    return { queued: 0, accepted: 0 };
+  }
+}
+
+export const samePath = (a: string | null | undefined, b: string) => !!a && resolve(a) === resolve(b);

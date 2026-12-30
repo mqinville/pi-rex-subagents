@@ -5,15 +5,15 @@
  *
  * Mechanism: press Escape once in the subagent's pane, exactly as a user would.
  * pi aborts the run on Escape: the running tool call is cancelled and its
- * process tree killed, and any messages still queued for the turn (earlier
- * `subagent_message` steers) are put back into the input box, not lost. The
+ * process tree killed. Messages the subagent accepted but had not read stay in
+ * its inbox queue (inbox-worker.ts); without an inbox, pi puts queued steers
+ * back into the input box. The
  * child's `agent_settled` handler parks an aborted run as `waiting` without
  * auto-exiting, so no result is sent to the parent.
  *
  * The stop is confirmed from the child's activity file (phase leaves `active`),
- * never assumed. Only then is the optional message pasted, through the normal
- * steer path, which starts it with a blank line so it is kept apart from any
- * restored queued text.
+ * never assumed. Only then is the optional message sent, through the normal
+ * steer path. Unread earlier messages go ahead of it, in the same turn.
  *
  * Escape is sent only while the child reports `active`, and only once per
  * call: two Escapes within 500 ms on an idle, empty pi editor open pi's
@@ -34,6 +34,8 @@ export interface InterruptTarget {
   cli?: string;
   /** The subagent's agent definition lets it spawn subagents of its own. */
   canSpawn?: boolean;
+  /** It accepts messages through its inbox: they wait there, not in pi's queue. */
+  inbox?: boolean;
 }
 
 export interface InterruptDeps {
@@ -73,8 +75,10 @@ function describeActivity(a: SubagentActivityState): string {
   return "working";
 }
 
-const QUEUED_NOTE =
-  "Any `subagent_message` texts it had not picked up yet were put back in its input box by pi";
+const queuedNote = (target: InterruptTarget) =>
+  target.inbox
+    ? "Any `subagent_message` texts it had accepted but not read yet are kept"
+    : "Any `subagent_message` texts it had not picked up yet were put back in its input box by pi";
 
 function childrenNote(target: InterruptTarget): string {
   return target.canSpawn
@@ -208,7 +212,7 @@ export async function interruptSubagent(
   if (!message) {
     return out(
       "interrupted",
-      `${stoppedNote} It is parked, waiting. ${QUEUED_NOTE}; they will be sent together with your next message. ` +
+      `${stoppedNote} It is parked, waiting. ${queuedNote(target)}; they will be sent together with your next message. ` +
         `Continue it with subagent_message({ name: "${name}", message }).`,
       true,
     );
@@ -225,7 +229,7 @@ export async function interruptSubagent(
   }
   return out(
     "interrupted",
-    `${stoppedNote} Your new instructions were delivered after the stop. ${QUEUED_NOTE} and went out ahead of your message, in the same submission. ` +
+    `${stoppedNote} Your new instructions were ${target.inbox ? "accepted" : "sent"} after the stop. ${queuedNote(target)} and go ahead of your message, in the same turn. ` +
       `Wait for its next result.`,
     true,
     true,

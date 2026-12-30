@@ -22,6 +22,7 @@ import { Type } from "typebox";
 import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { createSubagentActivityRecorder } from "./activity.ts";
 import { askingMarkerPath } from "./ask-user.ts";
+import { InboxWorker } from "./inbox-worker.ts";
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
   return agentStarted;
@@ -270,9 +271,23 @@ export default function (pi: ExtensionAPI) {
     } catch {}
   }
 
+  // Acknowledged messages from the parent. Accepting one answers an open
+  // question, exactly like the `input` event of a message typed in the pane.
+  const inbox = InboxWorker.fromEnv(pi, {
+    awaitingAnswer: () => awaitingAnswer,
+    accepted: () => {
+      awaitingAnswer = false;
+      clearQuestionStatus();
+    },
+    rejected: () => settle?.(),
+  });
+  // Decides again whether to exit, once pi has settled.
+  let settle: (() => void) | undefined;
+
   // Show widget + status bar on session start
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     recorder.sessionStart();
+    inbox?.start(ctx, (event as any).reason ?? "startup");
     const tools = pi.getAllTools();
     toolNames = tools.map((t) => t.name).sort();
     denied = parseDeniedTools(deniedToolsValue);
@@ -307,8 +322,10 @@ export default function (pi: ExtensionAPI) {
     // A new turn is starting — any pending ask_question has now been answered
     // (or superseded), so let auto-exit resume normally when this turn ends.
     awaitingAnswer = false;
+    settle = undefined;
     clearQuestionStatus();
     recorder.agentStart();
+    inbox?.runStarted();
   });
 
   // agent_end fires per low-level run, before pi may retry, compact and retry,
@@ -316,7 +333,11 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_end", (event) => {
     lastRunMessages = (event as any).messages as any[] | undefined;
     recorder.agentEndWaiting();
+    inbox?.runEnded();
   });
+
+  // Last boundary before settling: a message accepted since the last turn continues this run.
+  pi.on("agent_before_settle", (event) => inbox?.boundary(event));
 
   // agent_settled is final: pi will not continue on its own. Decide here.
   pi.on("agent_settled", (event, ctx) => {
@@ -327,9 +348,14 @@ export default function (pi: ExtensionAPI) {
     if ((event as any).aborted) {
       recorder.agentEndWaiting();
       if (autoExit) userTookOver = false;
+      inbox?.settled(true);
       return;
     }
+    settle = () => decide(messages, ctx);
+    settle();
+  });
 
+  function decide(messages: any[] | undefined, ctx: { shutdown(): void }): void {
     // Never shut down while this session still has work in flight:
     //  - awaitingAnswer: an ask_question is pending the orchestrator's reply.
     //  - runningChildrenCount(): this subagent spawned its own children and is
@@ -344,13 +370,21 @@ export default function (pi: ExtensionAPI) {
       autoExit &&
       shouldAutoExitOnAgentEnd(userTookOver, messages);
 
+    // A message that arrived after the last boundary starts another turn. From
+    // here to close() nothing is awaited, so none can slip in before the exit.
+    const errorInfo = findLatestAssistantError(messages);
+    if (!(shouldExit && errorInfo) && inbox?.settled(false)) {
+      recorder.agentEndWaiting();
+      return;
+    }
+
     if (shouldExit) {
+      inbox?.close();
       // Surface stopReason: "error" turns (auto-retry exhausted, provider
       // overload, etc.) to the parent via the .exit sidecar so the watcher
       // can report a clear failure with the underlying error message.
       // Without this the parent would only see exit code 0 and a stale
       // assistant message, mistaking the crash for a successful completion.
-      const errorInfo = findLatestAssistantError(messages);
       const sessionFile = process.env.PI_SUBAGENT_SESSION;
       if (errorInfo && sessionFile) {
         try {
@@ -379,7 +413,7 @@ export default function (pi: ExtensionAPI) {
       // the latest agent turn completed normally, not by who initiated it.
       userTookOver = false;
     }
-  });
+  }
 
   pi.on("turn_start", (event) => {
     recorder.turnStart((event as any).turnIndex);
@@ -387,10 +421,12 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("turn_end", (event) => {
     recorder.turnEnd((event as any).turnIndex);
+    return inbox?.boundary(event);
   });
 
   pi.on("before_provider_request", () => {
     recorder.beforeProviderRequest();
+    inbox?.reconcile();
   });
 
   pi.on("after_provider_response", () => {
@@ -425,6 +461,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", (event) => {
     clearQuestionStatus();
     recorder.sessionShutdown((event as any).reason);
+    inbox?.shutdown((event as any).reason);
   });
 
   // Toggle expand/collapse with Ctrl+Alt+O

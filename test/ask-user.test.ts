@@ -1,4 +1,5 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
+import { legacyWorker } from "./legacy-worker.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -559,6 +560,7 @@ describe("ask_user_question outcomes", () => {
       sessionFile,
       statusState: {},
       interactive: false,
+      ...legacyWorker(`id-${name}`, dir),
     };
     T.runningSubagents.set(running.id, running);
     writeFileSync(`${sessionFile}.asking`, "{}");
@@ -779,7 +781,7 @@ describe("ask_user_question outcomes", () => {
   it("two questions at once: pickers open one after the other, each answer to its own subagent", async () => {
     const a = addRunning("alpha");
     const otherFile = join(dir, "beta.jsonl");
-    const b = { ...a, id: "id-beta", name: "beta", blockId: "block:beta", sessionFile: otherFile };
+    const b = { ...a, id: "id-beta", name: "beta", blockId: "block:beta", sessionFile: otherFile, ...legacyWorker("id-beta", dir) };
     T.runningSubagents.set(b.id, b);
     writeFileSync(`${otherFile}.asking`, "{}");
     const pending: Array<(r: PickerResult) => void> = [];

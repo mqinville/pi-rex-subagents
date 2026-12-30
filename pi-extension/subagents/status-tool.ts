@@ -73,6 +73,8 @@ export interface LiveSubagent {
   activityProblem: string | null;
   /** Set while it waits on ask_question. */
   askingSince: number | null;
+  /** Messages from this session it has not accepted (queued) or not read yet. */
+  messages?: { queued: number; accepted: number };
 }
 
 /** One subagent of the calling session. */
@@ -370,6 +372,13 @@ function currentCall(activity: SubagentActivityState | null): { call: InFlightTo
 }
 
 function liveState(live: LiveSubagent, now: number): string {
+  const { queued = 0, accepted = 0 } = live.messages ?? {};
+  return liveActivity(live, now) +
+    (accepted ? `, ${plural(accepted, "message")} accepted but not read yet` : "") +
+    (queued ? `, ${plural(queued, "message")} not accepted yet` : "");
+}
+
+function liveActivity(live: LiveSubagent, now: number): string {
   const ran = formatDuration(now - live.startTime);
   if (live.askingSince != null) return `running ${ran}, waiting on a question for ${formatDuration(now - live.askingSince)}`;
   if (live.cli === "claude" || !live.snapshot) return `running ${ran} (Claude Code: no activity data)`;
