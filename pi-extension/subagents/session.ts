@@ -122,6 +122,8 @@ export interface SubagentLoadout {
    * resume uses the current config.
    */
   childExtensions?: string[] | null;
+  /** Id of the isolated workspace at `cwd`. Such a session resumes only there. */
+  workspace?: string;
 }
 
 /** Path of the loadout sidecar written next to a subagent session file. */
@@ -157,6 +159,7 @@ export function readSubagentLoadout(sessionFile: string, expectedAgent?: string 
     if (![null, "append", "replace"].includes(parsed.systemPromptMode)) return null;
     if (typeof parsed.autoExit !== "boolean" || !strings(parsed.spawnable)) return null;
     if (parsed.childExtensions !== undefined && !strings(parsed.childExtensions)) return null;
+    if (parsed.workspace !== undefined && (!text(parsed.workspace) || !text(parsed.cwd))) return null;
     return parsed as SubagentLoadout;
   } catch {
     return null;
@@ -198,6 +201,8 @@ export interface NameRegistryEntry {
   /** Short reason for a failed, cancelled or lost run. */
   outcomeDetail?: string;
   finishedAt?: number;
+  /** Isolated checkout this session owns. Kept after it ends, so nothing else is launched there. */
+  workspace?: OwnedWorkspace;
   /** Sessions that ran under this name before a fresh spawn replaced them, oldest first. */
   previous?: ReplacedSession[];
 }
@@ -206,6 +211,12 @@ export interface NameRegistryEntry {
 export interface ReplacedSession {
   sessionFile: string;
   cli?: string | null;
+  workspace?: OwnedWorkspace;
+}
+
+export interface OwnedWorkspace {
+  id: string;
+  path: string;
 }
 
 export const MAX_REGISTRY_TASK_LENGTH = 4_000;
@@ -246,7 +257,11 @@ function replacedSessions(current: NameRegistryEntry | undefined, sessionFile: s
   const kept = new Map<string, ReplacedSession>();
   for (const old of all) {
     if (typeof old?.sessionFile !== "string" || old.sessionFile === sessionFile) continue;
-    kept.set(old.sessionFile, { sessionFile: old.sessionFile, ...(old.cli ? { cli: old.cli } : {}) });
+    kept.set(old.sessionFile, {
+      sessionFile: old.sessionFile,
+      ...(old.cli ? { cli: old.cli } : {}),
+      ...(old.workspace ? { workspace: old.workspace } : {}),
+    });
   }
   return [...kept.values()];
 }

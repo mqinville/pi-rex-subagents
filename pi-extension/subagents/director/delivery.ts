@@ -1,9 +1,15 @@
 import { readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { writeJsonAtomic } from "../state.ts";
+import type { Workspace } from "./worktree.ts";
 
 /** A run belongs to a director even if the director is subsequently disabled. */
-export interface Assignment { runId: string; taskId?: string }
+export interface Assignment {
+  runId: string;
+  taskId?: string;
+  /** Set when the worker must run in its own checkout, never the shared one. */
+  workspace?: Workspace;
+}
 export interface Receipt extends Assignment {
   name: string;
   agent?: string;

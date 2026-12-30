@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   accessSync,
@@ -15,6 +15,7 @@ import {
   mkdirSync,
   copyFileSync,
   unlinkSync,
+  realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import {
@@ -52,6 +53,7 @@ import {
 } from "./state.ts";
 import { registerDirector } from "./director/index.ts";
 import type { Assignment, Receipt } from "./director/delivery.ts";
+import { validateWorkspace, type Workspace } from "./director/worktree.ts";
 import { loadExtensionConfig } from "./config.ts";
 import {
   answerSummary,
@@ -89,6 +91,7 @@ import {
   type NameRegistry,
   type SessionStats,
   type SubagentLoadout,
+  type NameRegistryEntry,
   type SubagentOutcome,
 } from "./session.ts";
 import {
@@ -638,6 +641,71 @@ function rexUnavailableResult() {
   };
 }
 
+// ── Isolated workspaces ──
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Throw unless this session and worker own `w` and its checkout is still sound. */
+function checkWorkspace(w: Workspace, run: { session: string; owner: string; taskId?: string }): void {
+  const refuse = (why: string) => {
+    throw new Error(`Refused isolated workspace ${w.id}: ${why}`);
+  };
+  if (w.session !== run.session) refuse("it belongs to another session");
+  if (w.owner !== run.owner) refuse(`it belongs to worker ${w.owner}`);
+  if (run.taskId !== undefined && w.task !== run.taskId) refuse(`it belongs to task ${w.task}`);
+  validateWorkspace(w);
+}
+
+/**
+ * Refuse a working directory inside a checkout this session isolated for another
+ * worker. It only covers where a process starts, not what its tools can reach.
+ */
+function assertOutsideWorkspaces(artifactDir: string, cwd: string, own?: string): void {
+  const owned = Object.values(readNameRegistry(artifactDir))
+    .flatMap((entry) => [entry, ...(entry.previous ?? [])])
+    .map((entry) => entry.workspace);
+  for (const running of runningSubagents.values()) owned.push(running.director?.workspace);
+  const target = canonicalPath(cwd);
+  for (const w of owned) {
+    if (!w || w.id === own) continue;
+    const root = canonicalPath(w.path);
+    if (target === root || target.startsWith(root + sep)) {
+      throw new Error(`${cwd} is inside isolated workspace ${w.id}; only its own worker may run there`);
+    }
+  }
+}
+
+/**
+ * Throw unless a finished session may be resumed here. A session isolated at
+ * launch resumes only through the director, in that same workspace; a shared one
+ * never moves into a workspace.
+ */
+function checkResumeWorkspace(
+  entry: NameRegistryEntry,
+  loadout: SubagentLoadout,
+  assignment: Assignment | undefined,
+  run: { session: string; owner: string; artifactDir: string; cwd: string },
+): void {
+  const w = assignment?.workspace;
+  if (w || entry.workspace || loadout.workspace) {
+    if (!w) {
+      throw new Error(`"${run.owner}" ran in an isolated workspace; only its director task can resume it`);
+    }
+    if (entry.workspace?.id !== w.id || loadout.workspace !== w.id ||
+        entry.workspace.path !== w.path || loadout.cwd !== w.path) {
+      throw new Error(`Refused isolated workspace ${w.id}: "${run.owner}" did not run there`);
+    }
+    checkWorkspace(w, { ...run, taskId: assignment.taskId });
+  }
+  assertOutsideWorkspaces(run.artifactDir, loadout.cwd ?? run.cwd, w?.id);
+}
+
 // ── Launch scripts ──
 
 export function shellEscape(s: string): string {
@@ -656,6 +724,18 @@ function resolveExecutable(name: string): string {
   }
   return name;
 }
+
+const GIT_REDIRECT_ENV = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NAMESPACE",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+];
 
 /**
  * The script a subagent block runs. It is self-contained (Rex starts it from
@@ -676,6 +756,8 @@ export function buildLaunchScript(p: {
   exitCodeFile: string;
   pidFile: string;
   gated?: boolean;
+  /** `cwd` is a worker's own checkout: run at its root or not at all. */
+  isolated?: boolean;
 }): string {
   const q = shellEscape;
   const lines = ["#!/bin/bash", ...p.header.map((h) => `# ${h.replace(/[\r\n]+/g, " ")}`)];
@@ -692,9 +774,16 @@ export function buildLaunchScript(p: {
   lines.push(`echo $$ > ${q(p.pidFile)}`);
   if (p.path) lines.push(`export PATH=${q(p.path)}`);
   for (const [k, v] of Object.entries(p.env)) lines.push(`export ${k}=${q(v)}`);
+  if (p.isolated) {
+    if (!p.cwd) throw new Error("An isolated launch needs its workspace directory");
+    // Inherited from the login shell, these would point Git at another checkout.
+    lines.push(`unset ${GIT_REDIRECT_ENV.join(" ")}`);
+  }
   if (p.cwd) {
+    // Rex falls back to $HOME, and a removed checkout can leave a plain directory.
+    const guard = p.isolated ? ` && [[ "$(pwd -P)" == ${q(canonicalPath(p.cwd))} && -f .git ]]` : "";
     lines.push(
-      `cd ${q(p.cwd)} || { echo "subagent: cannot cd to "${q(p.cwd)} >&2; echo 1 > ${q(p.exitCodeFile)}; exit 1; }`,
+      `cd ${q(p.cwd)}${guard} || { echo "subagent: cannot ${p.isolated ? "use workspace" : "cd to"} "${q(p.cwd)} >&2; echo 1 > ${q(p.exitCodeFile)}; exit 1; }`,
     );
   }
   lines.push(p.argv.map(q).join(" "));
@@ -1806,8 +1895,17 @@ async function launchSubagent(
   const sessionId = ctx.sessionManager.getSessionId();
   const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
 
+  // Config dir and profile resolve as for a shared launch; only the working
+  // directory moves into an isolated workspace.
   const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs);
-  const targetCwdForSession = effectiveCwd ?? ctx.cwd;
+  const workspace = director?.workspace;
+  if (workspace) {
+    if (params.cwd || agentDefs?.cwd) throw new Error("An isolated worker cannot also set cwd");
+    if (agentDefs?.cli === "claude") throw new Error("Isolated workspaces are not supported for Claude Code agents");
+    checkWorkspace(workspace, { session: sessionId, owner: subagentName, taskId: director?.taskId });
+  }
+  const targetCwdForSession = workspace?.path ?? effectiveCwd ?? ctx.cwd;
+  assertOutsideWorkspaces(artifactDir, targetCwdForSession, workspace?.id);
   const sessionDir = getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
 
   // Generate a deterministic session file path for this subagent.
@@ -1941,9 +2039,10 @@ async function launchSubagent(
     identity: identityInSystemPrompt ? identity : null,
     spawnable: agentDefs?.subagentAgents ?? null,
     autoExit: agentDefs?.autoExit ?? false,
-    cwd: effectiveCwd ?? ctx.cwd,
+    cwd: targetCwdForSession,
     agentDir: resolvedAgentDir,
     childExtensions: toolAllowlist ? [...extConfig.childExtensions] : null,
+    ...(workspace ? { workspace: workspace.id } : {}),
   };
 
   // Apply model, identity, and the default-deny tool/extension restriction via
@@ -2007,14 +2106,15 @@ async function launchSubagent(
     ],
     env,
     path: process.env.PATH,
-    cwd: effectiveCwd ?? ctx.cwd,
+    cwd: targetCwdForSession,
     argv: parts,
     exitCodeFile,
     pidFile,
     gated: !!director,
+    isolated: !!workspace,
   });
 
-  const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd ?? ctx.cwd });
+  const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: targetCwdForSession });
 
   const running: RunningSubagent = {
     id, director,
@@ -3310,6 +3410,8 @@ function registerAskUserQuestion(pi: ExtensionAPI): void {
 }
 
 export const __test__ = {
+  checkResumeWorkspace,
+  assertOutsideWorkspaces,
   resetGroupContext() {
     groupContext = null;
     groupSessionId = null;
@@ -3663,6 +3765,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           task: running.task.slice(0, MAX_REGISTRY_TASK_LENGTH),
           runId: running.id,
           startedAt: running.startTime,
+          ...(running.director?.workspace
+            ? { workspace: { id: running.director.workspace.id, path: running.director.workspace.path } }
+            : {}),
         });
 
         commitWorker(running);
@@ -4088,6 +4193,18 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
+        try {
+          checkResumeWorkspace(entry, loadout, assignment, {
+            session: ctx.sessionManager.getSessionId(),
+            owner: name,
+            artifactDir: parentArtifactDir,
+            cwd: ctx.cwd,
+          });
+        } catch (err: any) {
+          const msg = err?.message ?? String(err);
+          return { content: [{ type: "text" as const, text: msg }], details: { error: msg } };
+        }
+
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
 
         // Record entry count before resuming so we can extract new messages.
@@ -4159,6 +4276,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           exitCodeFile,
           pidFile,
           gated: !!assignment,
+          isolated: !!assignment?.workspace,
         });
 
         // Hold the name across both awaits, so no other launch can write this transcript.
