@@ -250,9 +250,10 @@ export default function (pi: ExtensionAPI) {
   let userTookOver = false;
   let agentStarted = false;
   // Set when ask_question is called; suppresses auto-exit so the session stays
-  // open while it waits for the orchestrator's reply. Cleared when the reply
-  // lands — on `input` (covers a reply steered into the current run) and on
-  // `agent_start` (covers a reply that starts a fresh turn after parking).
+  // open while it waits for the orchestrator's reply. Only a reply clears it:
+  // text submitted here (`input`) or an accepted inbox message. A turn starting
+  // is none: this worker's own subagents report with messages that start turns,
+  // and pi starts runs again to retry or compact.
   let awaitingAnswer = false;
   /** Id of the latest question; the parent sends it back with an answer from its picker. */
   let questionId: string | undefined;
@@ -323,14 +324,17 @@ export default function (pi: ExtensionAPI) {
     } catch {} // usually there is none
   }
 
+  function answered(current?: string): void {
+    awaitingAnswer = false;
+    clearQuestionStatus();
+    clearUnanswered(current);
+  }
+
   // Acknowledged messages from the parent. Accepting one answers an open
   // question, exactly like the `input` event of a message typed in the pane.
   const inbox = InboxWorker.fromEnv(pi, {
     question: () => (awaitingAnswer ? questionId : undefined),
-    accepted: () => {
-      awaitingAnswer = false;
-      clearQuestionStatus();
-    },
+    accepted: () => answered(),
     rejected: () => settle?.(),
   });
   // Decides again whether to exit, once pi has settled.
@@ -353,18 +357,17 @@ export default function (pi: ExtensionAPI) {
     renderWidget(ctx, null);
   });
 
-  pi.on("input", () => {
+  pi.on("input", (_event, ctx) => {
     recorder.input();
     // A submitted message is the orchestrator's (or a human's) reply — the
     // pending ask_question has been answered, however it was delivered. Clear
-    // here, not only on agent_start, because a reply steered in *mid-run* is
+    // here, not on agent_start, because a reply steered in *mid-run* is
     // absorbed into the current run (pi's `steer` behavior injects it before
     // the next LLM call): no new agent_start fires, so without this the flag
     // would stay set and agent_settled would park the session as `waiting` even
     // though the answer already arrived and was consumed. (The `input` event
     // fires for mid-run steers because prompt() emits it before queueing.)
-    awaitingAnswer = false;
-    clearQuestionStatus();
+    answered(ctx?.sessionManager?.getSessionFile());
     // Ignore the initial task message that starts an autonomous subagent.
     // Only inputs after the first agent run has started count as user takeover.
     if (!shouldMarkUserTookOver(agentStarted)) return;
@@ -375,14 +378,9 @@ export default function (pi: ExtensionAPI) {
     recorder.beforeAgentStart();
   });
 
-  pi.on("agent_start", (_event, ctx) => {
+  pi.on("agent_start", () => {
     agentStarted = true;
-    // A new turn is starting — any pending ask_question has now been answered
-    // (or superseded), so let auto-exit resume normally when this turn ends.
-    awaitingAnswer = false;
     settle = undefined;
-    clearQuestionStatus();
-    clearUnanswered(ctx?.sessionManager?.getSessionFile());
     recorder.agentStart();
     inbox?.runStarted();
   });

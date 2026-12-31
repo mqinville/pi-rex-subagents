@@ -1892,9 +1892,9 @@ describe("subagent-done.ts", () => {
           assert.equal(record.errorMessage, "Worker exited with an unanswered question: v1 or v2?");
           assert.ok(!existsSync(`${sessionFile}.asking`));
           assert.ok(!existsSync(`${sessionFile}.ask`), "a resumed run does not repeat the question");
-          emit("agent_start", {}, inSession(join(dir, "another.jsonl")));
+          emit("input", {}, inSession(join(dir, "another.jsonl")));
           assert.ok(existsSync(`${sessionFile}.exit`), "a turn in another conversation answers nothing");
-          emit("agent_start", {}, inSession(sessionFile));
+          emit("input", {}, inSession(sessionFile));
           assert.ok(!existsSync(`${sessionFile}.exit`));
         }
 
@@ -1904,7 +1904,7 @@ describe("subagent-done.ts", () => {
         assert.ok(!existsSync(`${sessionFile}.exit`), "an answered question is no failure");
 
         writeFileSync(`${sessionFile}.exit`, JSON.stringify({ type: "error", errorMessage: "overloaded" }));
-        emit("agent_start", {}, inSession(sessionFile));
+        emit("input", {}, inSession(sessionFile));
         assert.ok(existsSync(`${sessionFile}.exit`), "other failures are kept");
       } finally {
         restore();
@@ -1912,7 +1912,7 @@ describe("subagent-done.ts", () => {
       }
     });
 
-    it("exits when the reply arrives as a new turn (agent_start also clears the flag)", async () => {
+    it("exits when the reply arrives as a new turn", async () => {
       const dir = createTestDir();
       const { emit, ask, restore } = setupCapturingExtension(join(dir, "s.jsonl"));
       try {
@@ -1922,6 +1922,11 @@ describe("subagent-done.ts", () => {
         emit("agent_end", { messages: [] });
         emit("agent_settled", { aborted: false }, { shutdown() { shutdown1 = true; } });
         assert.equal(shutdown1, false, "parks while waiting");
+        // A subagent of its own reports: that starts a turn, but answers nothing.
+        emit("agent_start");
+        emit("agent_end", { messages: [] });
+        emit("agent_settled", { aborted: false }, { shutdown() { shutdown1 = true; } });
+        assert.equal(shutdown1, false, "still waiting");
         // Reply arrives as a fresh turn after the subagent had parked.
         emit("input");
         emit("agent_start");
