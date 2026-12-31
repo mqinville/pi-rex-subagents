@@ -758,7 +758,8 @@ describe("ask_user_question outcomes", () => {
     nextAction = answer(["In memory"]);
     const pi = { sendMessage: (m: any, o: any) => sent.push({ m, o }) };
     T.reaskInterruptedPickers(pi);
-    await new Promise((r) => setTimeout(r, 50));
+    // The note follows the subagent's acknowledgement, which is polled for ever less often.
+    for (let i = 0; sent.length === 0 && i < 100; i++) await new Promise((r) => setTimeout(r, 50));
     assert.equal(customCalls.length, 1);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].m.customType, "ask_user_answer");
