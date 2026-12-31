@@ -4,6 +4,19 @@ Who owns a worker's state from the moment its name is reserved until its run is 
 
 A **worker** is a name and its conversation. A **run** is one process working on that conversation: every launch and every resume is a new run with its own ID. A director chooses the run ID beforehand; otherwise the launch does.
 
+## Where the code is
+
+`index.ts` registers the tools and commands, and owns the live state, Rex panes and UI. The rest is in `pi-extension/subagents/lifecycle/`. It keeps no state of its own, and gets what it needs as arguments:
+
+| File | Does | Leaves to `index.ts` |
+| --- | --- | --- |
+| `launch.ts` | Prepares a run, new or resumed | Reserving the name, opening the pane, releasing the script |
+| `launch-script.ts`, `workspace.ts` | The script; where a worker may start | |
+| `recovery.ts` | Reads saved runs, reserves them, decides what became of each | Watching, finishing, saving |
+| `result.ts` | Turns what a run left behind into its result and words it | Closing or keeping the pane |
+| `delivery.ts` | Hands the result over, in order | Retiring the run |
+| `worker.ts` | The types they share | |
+
 ## Who owns what
 
 ### Live state
@@ -52,9 +65,9 @@ free ──▶ reserved ──▶ running ──▶ ended ──▶ retired ─�
 
 **Reserve.** The name is checked and reserved without an `await` in between, so parallel calls can't both get it. A director also hands out the run ID here.
 
-**Prepare.** Everything the process needs is written: session seed, loadout, inbox, task file and script. A refusal by a permission check comes before any of it that could be mistaken for a run.
+**Prepare.** Everything the process needs is written, except the script: session seed, loadout, inbox and task file. Nothing is started. Permission and workspace checks come first, so a refusal leaves no loadout or inbox behind.
 
-**Open.** Rex opens the pane. The run enters `runningSubagents` before its name leaves `reservedNames` (launch), or directly after with no `await` in between (resume), so the slot is never seen free.
+**Open.** The script is written and Rex opens the pane. The run enters `runningSubagents` before its name leaves `reservedNames`, so the slot is never seen free.
 
 **Commit.** The state file and the registry are written. For a director run the script is still waiting: Rex may open a pane although its reply was lost, and a process nobody recorded must not run. Only if both records name this run, and the director still wants it, is the permit created. Otherwise the script gives up by itself and is collected like any failed run. Consuming the permit is atomic, so a script opened twice starts one process.
 

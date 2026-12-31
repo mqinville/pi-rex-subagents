@@ -3,21 +3,17 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  accessSync,
-  constants as fsConstants,
   readdirSync,
   readFileSync,
   writeFileSync,
   existsSync,
   mkdirSync,
   unlinkSync,
-  realpathSync,
   statSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import {
   applyViewAction,
   closeSubagentBlock,
@@ -46,8 +42,29 @@ import {
 } from "./state.ts";
 import { registerDirector } from "./director/index.ts";
 import type { Assignment } from "./director/delivery.ts";
-import { git, validateOwnership, validateWorkspace, type Workspace } from "./director/worktree.ts";
+import { validateOwnership } from "./director/worktree.ts";
 import { deliver } from "./lifecycle/delivery.ts";
+import {
+  buildPiPromptArgs,
+  buildSubagentToolAllowlist,
+  getAgentConfigDir,
+  LaunchRefused,
+  prepareLaunch,
+  prepareResume,
+  resolveEffectiveInteractive,
+  resolveEffectiveSessionMode,
+  resolveLaunchBehavior,
+  resolveResumeLaunchBehavior,
+  resolveSubagentPaths,
+  SPAWNING_TOOLS,
+  type AgentDefaults,
+  type AgentDefinition,
+  type ParentSession,
+  type PreparedRun,
+  type Sandbox,
+  type SubagentSessionMode,
+} from "./lifecycle/launch.ts";
+import { buildLaunchScript, shellEscape } from "./lifecycle/launch-script.ts";
 import { fromPersisted, loadSavedState, recoverRuns, reserveSaved, toPersisted } from "./lifecycle/recovery.ts";
 import {
   collectResult,
@@ -60,6 +77,7 @@ import {
   type RunPane,
 } from "./lifecycle/result.ts";
 import type { FailedSubagent, RunningSubagent, SubagentResult, WatchOutcome } from "./lifecycle/worker.ts";
+import { assertOutsideWorkspaces, checkResumeWorkspace, checkWorkspace } from "./lifecycle/workspace.ts";
 import { loadExtensionConfig } from "./config.ts";
 import {
   answerSummary,
@@ -77,7 +95,6 @@ import {
 } from "./ask-user.ts";
 import { FOCUS_SHORTCUT, SubagentWidget } from "./widget.ts";
 import {
-  createInbox,
   failureText,
   inboxDir,
   inboxRuns,
@@ -98,7 +115,6 @@ import {
 import { interruptSubagent, requestStop, type InterruptDeps } from "./interrupt.ts";
 
 import {
-  countSessionEntryLines,
   readableNewEntries,
   getSessionId,
   markNameResumed,
@@ -107,8 +123,6 @@ import {
   readSubagentLoadout,
   registerName,
   resolveNameInRegistry,
-  seedSubagentSessionFile,
-  writeSubagentLoadout,
   type NameRegistry,
   type SessionStats,
   type SubagentLoadout,
@@ -120,7 +134,6 @@ import {
   advanceStatusState,
   capStatusLines,
   classifyStatus,
-  createStatusState,
   forceStatusAfterInterrupt,
   formatElapsedDuration,
   formatStatusAggregate,
@@ -129,7 +142,6 @@ import {
   loadStatusConfig,
 } from "./status.ts";
 import {
-  getSubagentActivityFile,
   readSubagentActivityFile,
   type ActivityReadResult,
   type SubagentActivityState,
@@ -148,6 +160,8 @@ import {
   type StatusRequest,
   type SubagentRecord,
 } from "./status-tool.ts";
+
+export { buildLaunchScript, shellEscape };
 
 /** Absolute path to `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
 const SUBAGENTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -215,62 +229,14 @@ const SubagentParams = Type.Object({
   ),
 });
 
-type SubagentSessionMode = "standalone" | "lineage-only" | "fork";
-
-interface AgentDefaults {
-  model?: string;
-  tools?: string;
-  skills?: string;
-  thinking?: string;
-  /**
-   * If set (non-empty), this agent is granted the full subagent spawning
-   * toolset and may only spawn the listed agents. Presence of this field —
-   * not the `tools` list — is what grants spawning. Enforced in the child via
-   * the PI_SUBAGENT_ALLOWED env var.
-   */
-  subagentAgents?: string[];
-  autoExit?: boolean;
-  interactive?: boolean;
-  systemPromptMode?: "append" | "replace";
-  sessionMode?: SubagentSessionMode;
-  cwd?: string;
-  cli?: string;
-  body?: string;
-  disableModelInvocation?: boolean;
-}
-
 type AgentSource = "package" | "global" | "project";
-
-interface AgentDefinition extends AgentDefaults {
-  name: string;
-  description?: string;
-  disableModelInvocation: boolean;
-}
 
 interface ListedAgentDefinition extends AgentDefinition {
   source: AgentSource;
 }
 
-/**
- * The full subagent lifecycle/spawning toolset registered by this extension.
- * An agent is granted these (and this extension is loaded into its child
- * process) only when its frontmatter declares a non-empty `subagent_agents`.
- */
-const SPAWNING_TOOLS = [
-  "subagent",
-  "subagent_message",
-  "subagent_interrupt",
-  "subagent_status",
-  "subagents_list",
-] as const;
-
 /** Built-in tools pi provides natively — no extension needs to be loaded. */
 const BUILTIN_TOOLS = new Set(["read", "write", "edit", "bash", "grep", "find", "ls"]);
-
-/** Resolve the global agent config directory, respecting PI_CODING_AGENT_DIR. */
-function getAgentConfigDir(): string {
-  return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-}
 
 // ── Runtime tool-extension registration ─────────────────────────────────────
 // `getToolExtensionPath` otherwise only knows a closed set of tool names. Other
@@ -488,77 +454,6 @@ function discoverAgentDefinitions(): ListedAgentDefinition[] {
   return SUBAGENT_ALLOWLIST ? all.filter((a) => SUBAGENT_ALLOWLIST.has(a.name)) : all;
 }
 
-function resolveSubagentPaths(
-  params: Static<typeof SubagentParams>,
-  agentDefs: AgentDefaults | null,
-): { effectiveCwd: string | null; localAgentDir: string | null; effectiveAgentDir: string } {
-  const rawCwd = params.cwd ?? agentDefs?.cwd ?? null;
-  const cwdIsFromAgent = !params.cwd && agentDefs?.cwd != null;
-  const cwdBase = cwdIsFromAgent ? getAgentConfigDir() : process.cwd();
-  const effectiveCwd = rawCwd
-    ? rawCwd.startsWith("/")
-      ? rawCwd
-      : join(cwdBase, rawCwd)
-    : null;
-  const localAgentDir = effectiveCwd ? join(effectiveCwd, ".pi", "agent") : null;
-  const effectiveAgentDir =
-    localAgentDir && existsSync(localAgentDir) ? localAgentDir : getAgentConfigDir();
-  return { effectiveCwd, localAgentDir, effectiveAgentDir };
-}
-
-function getDefaultSessionDirFor(cwd: string, agentDir: string): string {
-  const safePath = `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-  const sessionDir = join(agentDir, "sessions", safePath);
-  if (!existsSync(sessionDir)) {
-    mkdirSync(sessionDir, { recursive: true });
-  }
-  return sessionDir;
-}
-
-function resolveEffectiveSessionMode(
-  params: Static<typeof SubagentParams>,
-  agentDefs: AgentDefaults | null,
-): SubagentSessionMode {
-  return agentDefs?.sessionMode ?? "standalone";
-}
-
-function resolveLaunchBehavior(
-  params: Static<typeof SubagentParams>,
-  agentDefs: AgentDefaults | null,
-): {
-  sessionMode: SubagentSessionMode;
-  seededSessionMode: "lineage-only" | "fork" | null;
-  inheritsConversationContext: boolean;
-  taskDelivery: "direct" | "artifact";
-} {
-  const sessionMode = resolveEffectiveSessionMode(params, agentDefs);
-  const inheritsConversationContext = sessionMode === "fork";
-  return {
-    sessionMode,
-    seededSessionMode: sessionMode === "standalone" ? null : sessionMode,
-    inheritsConversationContext,
-    taskDelivery: inheritsConversationContext ? "direct" : "artifact",
-  };
-}
-
-/**
- * Decide whether a subagent is interactive (user-driven, long-running).
- *
- * Resolution order:
- *   1. Explicit `interactive` frontmatter field on the agent.
- *   2. Default: the inverse of `auto-exit`. Agents that auto-exit are
- *      autonomous (scout, researcher) and the parent session should be
- *      woken on stall/recovery transitions. Agents that don't auto-exit are
- *      driven by the user in their own pane (worker) and stall pings are noise.
- */
-function resolveEffectiveInteractive(
-  _params: Static<typeof SubagentParams>,
-  agentDefs: AgentDefaults | null,
-): boolean {
-  if (agentDefs?.interactive != null) return agentDefs.interactive;
-  return !(agentDefs?.autoExit ?? false);
-}
-
 function loadAgentDefaults(agentName: string): AgentDefaults | null {
   const configDir = getAgentConfigDir();
   const paths = [
@@ -652,214 +547,6 @@ function rexUnavailableResult() {
     content: [{ type: "text" as const, text: rexSetupHint() }],
     details: { error: "rex not available" },
   };
-}
-
-// ── Isolated workspaces ──
-
-function canonicalPath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
-  }
-}
-
-/** Throw unless this session and worker own `w` and its checkout is still sound. */
-function checkWorkspace(
-  w: Workspace,
-  run: { session: string; owner: string; taskId?: string },
-  validate: (w: Workspace) => void = validateWorkspace,
-): void {
-  const refuse = (why: string) => {
-    throw new Error(`Refused isolated workspace ${w.id}: ${why}`);
-  };
-  if (w.session !== run.session) refuse("it belongs to another session");
-  if (w.owner !== run.owner) refuse(`it belongs to worker ${w.owner}`);
-  if (run.taskId !== undefined && w.task !== run.taskId) refuse(`it belongs to task ${w.task}`);
-  validate(w);
-}
-
-/**
- * Refuse a working directory inside a checkout this session isolated for another
- * worker. It only covers where a process starts, not what its tools can reach.
- */
-function assertOutsideWorkspaces(artifactDir: string, cwd: string, own?: string): void {
-  const owned = Object.values(readNameRegistry(artifactDir))
-    .flatMap((entry) => [entry, ...(entry.previous ?? [])])
-    .map((entry) => entry.workspace);
-  for (const running of runningSubagents.values()) owned.push(running.director?.workspace);
-  const target = canonicalPath(cwd);
-  for (const w of owned) {
-    if (!w || w.id === own) continue;
-    const root = canonicalPath(w.path);
-    if (target === root || target.startsWith(root + sep)) {
-      throw new Error(`${cwd} is inside isolated workspace ${w.id}; only its own worker may run there`);
-    }
-  }
-}
-
-/** `requireRoot` task work must happen at the director's root, whatever a role or snapshot says. */
-function assertAtRoot(assignment: Assignment | undefined, cwd: string, root: string): void {
-  if (assignment?.requireRoot && !assignment.workspace && canonicalPath(cwd) !== canonicalPath(root)) {
-    throw new Error(`This task must run in ${root}, not ${cwd}`);
-  }
-}
-
-/**
- * Bash condition, true only in the very checkout `w` records, still detached at
- * the HEAD it has now. It runs just before Pi starts: the script may have waited
- * for its permit long after `w` was validated.
- */
-function workspaceGuard(w: Workspace): string {
-  const q = shellEscape;
-  const marker = join(w.admin, "pi-workspace.json");
-  const record = readFileSync(marker, "utf8").replace(/\n+$/, "");
-  const recorded = JSON.parse(record);
-  if (Object.entries(w).some(([key, value]) => recorded[key] !== value)) {
-    throw new Error(`Refused isolated workspace ${w.id}: its ownership record does not match`);
-  }
-  const head = git(w.path, "rev-parse", "--verify", "HEAD^{commit}");
-  const sameInode = (path: string, inode: string) =>
-    `[[ -d ${q(path)} && ! -L ${q(path)} ]] && read -r ino _ < <(ls -di -- ${q(path)}) && [[ "$ino" == ${q(inode)} ]]`;
-  const holds = (path: string, text: string) => `[[ -f ${q(path)} && ! -L ${q(path)} && "$(<${q(path)})" == ${q(text)} ]]`;
-  const commondir = q(join(w.admin, "commondir"));
-  return [
-    `cd ${q(w.path)}`,
-    `[[ "$(pwd -P)" == ${q(w.path)} ]]`,
-    sameInode(w.path, w.pathInode),
-    sameInode(w.admin, w.adminInode),
-    holds(join(w.path, ".git"), `gitdir: ${w.admin}`),
-    holds(join(w.admin, "gitdir"), join(w.path, ".git")),
-    `[[ -f ${commondir} && "$(cd ${q(w.admin)} && cd "$(<${commondir})" && pwd -P)" == ${q(w.common)} ]]`,
-    holds(marker, record),
-    // Exit status 1 means detached; 0 is a branch, anything else an error.
-    `{ git symbolic-ref -q HEAD >/dev/null; [[ $? == 1 ]]; }`,
-    `[[ "$(git rev-parse --verify -q 'HEAD^{commit}')" == ${q(head)} ]]`,
-  ].join(" &&\n  ");
-}
-
-/**
- * Throw unless a finished session may be resumed here. A session isolated at
- * launch resumes only through the director, in that same workspace; a shared one
- * never moves into a workspace.
- */
-function checkResumeWorkspace(
-  entry: NameRegistryEntry,
-  loadout: SubagentLoadout,
-  assignment: Assignment | undefined,
-  run: { session: string; owner: string; artifactDir: string; cwd: string },
-): void {
-  const w = assignment?.workspace;
-  if (w || entry.workspace || loadout.workspace) {
-    if (!w) {
-      throw new Error(`"${run.owner}" ran in an isolated workspace; only its director task can resume it`);
-    }
-    if (entry.workspace?.id !== w.id || loadout.workspace !== w.id ||
-        entry.workspace.path !== w.path || loadout.cwd !== w.path) {
-      throw new Error(`Refused isolated workspace ${w.id}: "${run.owner}" did not run there`);
-    }
-    checkWorkspace(w, { ...run, taskId: assignment.taskId });
-  }
-  assertAtRoot(assignment, loadout.cwd ?? run.cwd, run.cwd);
-  assertOutsideWorkspaces(run.artifactDir, loadout.cwd ?? run.cwd, w?.id);
-}
-
-// ── Launch scripts ──
-
-export function shellEscape(s: string): string {
-  return "'" + s.replace(/'/g, "'\\''") + "'";
-}
-
-/** Absolute path of an executable on this process's PATH, or the bare name. */
-function resolveExecutable(name: string): string {
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, name);
-    try {
-      accessSync(candidate, fsConstants.X_OK);
-      return candidate;
-    } catch {}
-  }
-  return name;
-}
-
-const GIT_REDIRECT_ENV = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_COMMON_DIR",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_NAMESPACE",
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_COUNT",
-];
-
-/**
- * The script a subagent block runs. It is self-contained (Rex starts it from
- * the login shell, not from this pi process): it carries the subagent's env
- * vars, PATH, cwd and the full command, records its PID, and writes the exit
- * code to a sidecar so a result survives even if nobody was watching.
- *
- * OSC7577_TOKEN is unset so Rex can't bring the subagent back on its own after
- * a restart, outside this extension's control (and possibly without its tool
- * restrictions). Resuming goes only through subagent_message.
- */
-export function buildLaunchScript(p: {
-  header: string[];
-  env: Record<string, string>;
-  path?: string;
-  cwd?: string | null;
-  argv: string[];
-  exitCodeFile: string;
-  pidFile: string;
-  gated?: boolean;
-  /** A worker's own checkout, replacing `cwd`: run there or not at all. */
-  workspace?: Workspace;
-}): string {
-  const q = shellEscape;
-  const lines = ["#!/bin/bash", ...p.header.map((h) => `# ${h.replace(/[\r\n]+/g, " ")}`)];
-  lines.push("unset OSC7577_TOKEN");
-  // Rex can create a pane even if its reply is lost. A director process must
-  // not run until its parent has committed the block and registry. rmdir
-  // consumes the one-shot permit even if the same script is opened twice.
-  if (p.gated) {
-    const permit = q(`${p.pidFile}.go`);
-    lines.push(`for ((i=0; i<600; i++)); do [[ -d ${permit} ]] && break; sleep .1; done`);
-    lines.push(`rmdir ${permit} 2>/dev/null || { echo 'Worker launch not committed' >&2; exit 125; }`);
-  }
-  lines.push(`rm -f ${q(p.exitCodeFile)}`);
-  lines.push(`echo $$ > ${q(p.pidFile)}`);
-  if (p.path) lines.push(`export PATH=${q(p.path)}`);
-  for (const [k, v] of Object.entries(p.env)) lines.push(`export ${k}=${q(v)}`);
-  if (p.workspace) {
-    // Inherited from the login shell, these would point Git at another checkout.
-    lines.push(`unset ${GIT_REDIRECT_ENV.join(" ")}`);
-  }
-  const failed = (what: string) =>
-    `{ echo "subagent: cannot ${what} >&2; echo 1 > ${q(p.exitCodeFile)}; exit 1; }`;
-  if (p.workspace) {
-    // Rex falls back to $HOME, and the checkout may have been replaced.
-    lines.push(`${workspaceGuard(p.workspace)} ||\n  ${failed(`use workspace "${q(p.workspace.path)}`)}`);
-  } else if (p.cwd) {
-    lines.push(`cd ${q(p.cwd)} || ${failed(`cd to "${q(p.cwd)}`)}`);
-  }
-  lines.push(p.argv.map(q).join(" "));
-  lines.push("code=$?");
-  lines.push(`printf '%s\\n' "$code" > ${q(`${p.exitCodeFile}.tmp`)} && mv -f ${q(`${p.exitCodeFile}.tmp`)} ${q(p.exitCodeFile)}`);
-  lines.push('exit "$code"');
-  return lines.join("\n") + "\n";
-}
-
-function safeFileName(name: string, fallback: string): string {
-  return (
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, "")
-      .replace(/\s+/g, "-")
-      .replace(/-+/g, "-")
-      .replace(/^-|-$/g, "") || fallback
-  );
 }
 
 // ── Rex group context ──
@@ -1171,54 +858,6 @@ async function focusSubagentByName(name: string, ctx: ExtensionContext): Promise
 }
 
 /**
- * Build the positional prompt args for a Pi CLI subagent launch.
- *
- * In artifact-backed launches (lineage-only, standalone), Pi's buildInitialMessage()
- * concatenates @file content with messages[0] into one initial prompt. That breaks
- * /skill: expansion because the message no longer starts with "/skill:". Only
- * messages[1..] are sent as separate follow-up prompts where /skill: is recognized.
- *
- * When there are skill prompts AND artifact-backed delivery, we prepend an empty
- * first positional message so that /skill: args land in messages[1..] and arrive
- * as standalone prompts in the child session.
- */
-const SUBAGENT_CONTROL_TOOLS = ["ask_question"] as const;
-
-/**
- * Build the child --tools allowlist.
- *
- * Pi 0.70+ applies --tools to built-in, extension, and custom tools. If a
- * subagent definition restricts tools to e.g. "read,bash,write", the child
- * control tools from subagent-done.ts would otherwise be hidden, leaving a
- * manually resumed or user-touched subagent unable to call ask_question.
- */
-function buildSubagentToolAllowlist(
-  effectiveTools?: string,
-  opts?: { grantSpawning?: boolean },
-): string | null {
-  const requested = (effectiveTools ?? "")
-    .split(",")
-    .map((tool) => tool.trim())
-    .filter(Boolean);
-
-  const grantSpawning = opts?.grantSpawning ?? false;
-
-  // No explicit tool restriction and no spawning grant → don't pass --tools at
-  // all (the child keeps its default toolset).
-  if (requested.length === 0 && !grantSpawning) return null;
-
-  const allow = new Set(requested);
-  if (grantSpawning) {
-    for (const tool of SPAWNING_TOOLS) allow.add(tool);
-  }
-  for (const tool of SUBAGENT_CONTROL_TOOLS) {
-    allow.add(tool);
-  }
-
-  return [...allow].join(",");
-}
-
-/**
  * Apply a loadout snapshot's sandbox to a pi command's `parts` array: model,
  * identity (system prompt), and the default-deny tool/extension restriction
  * (`--no-extensions` + `--tools` + one `-e` per tool-backing extension).
@@ -1277,26 +916,6 @@ function applySandboxToParts(
       parts.push("-e", extPath);
     }
   }
-}
-
-function buildPiPromptArgs(params: {
-  effectiveSkills?: string;
-  taskDelivery: "direct" | "artifact";
-  taskArg: string;
-}): string[] {
-  const skillPrompts = (params.effectiveSkills ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((skill) => `/skill:${skill}`);
-
-  const needsSeparator = params.taskDelivery === "artifact" && skillPrompts.length > 0;
-
-  return [
-    ...(needsSeparator ? [""] : []),
-    ...skillPrompts,
-    params.taskArg,
-  ];
 }
 
 function activityLabel(activity: SubagentActivityState): string | undefined {
@@ -1999,14 +1618,6 @@ function startStatusRefresh(pi: ExtensionAPI) {
   (globalThis as any)[STATUS_INTERVAL_KEY] = statusInterval;
 }
 
-// Resuming a finished session is always autonomous: the relaunched agent runs
-// its follow-up task to completion and the harness delivers the result as a
-// steer message (fire-and-forget). An interactive resume would park the pane
-// waiting for the user, contradicting that result-delivery model.
-function resolveResumeLaunchBehavior(): { autoExit: boolean; interactive: boolean } {
-  return { autoExit: true, interactive: false };
-}
-
 function startWidgetRefresh() {
   if (widgetInterval) return;
   updateWidget(); // immediate first render
@@ -2021,345 +1632,66 @@ type LaunchCtx = {
   cwd: string;
 };
 
-/** Sidecar paths for a subagent run (exit code + PID written by the launch script). */
-function runSidecars(artifactDir: string, id: string): { exitCodeFile: string; pidFile: string } {
-  const dir = join(artifactDir, "subagent-exit");
-  mkdirSync(dir, { recursive: true });
-  return { exitCodeFile: join(dir, `${id}.code`), pidFile: join(dir, `${id}.pid`) };
-}
-
-/**
- * Write the launch script and open the subagent's Rex block. Shared by fresh
- * spawns and resumes.
- */
-async function openSubagentBlock(params: {
-  sessionId: string;
-  name: string;
-  scriptFile: string;
-  script: string;
-  cwd?: string | null;
-}): Promise<{ blockId: string; layerId: string | null }> {
-  mkdirSync(dirname(params.scriptFile), { recursive: true });
-  writeFileSync(params.scriptFile, params.script, { mode: 0o755 });
-  const gctx = getGroupContext(params.sessionId);
-  const block = await spawnSubagentBlock(
-    gctx,
-    {
-      label: params.name,
-      command: ["/bin/bash", params.scriptFile],
-      cwd: params.cwd ?? undefined,
-      interactive: extConfig.launch.interactiveShell,
-    },
-    { name: params.name },
-  );
-  persistSessionState();
-  return block;
-}
-
-/** Create a run's inbox. Returns its path and the env vars that tell the worker who it is. */
-function openInbox(
-  artifactDir: string, id: string, parent: string, run: InboxRun, director?: Assignment,
-): { inbox: string; env: Record<string, string> } {
-  const inbox = inboxDir(artifactDir, id);
-  createInbox(inbox, run);
-  return {
-    inbox,
-    env: {
-      PI_SUBAGENT_INBOX: inbox,
-      PI_SUBAGENT_PARENT: parent,
-      ...(director?.taskId ? { PI_SUBAGENT_TASK: director.taskId } : {}),
-      ...(director?.workspace ? { PI_SUBAGENT_WORKSPACE: director.workspace.id } : {}),
-    },
-  };
-}
-
 /** Env vars that tie a child to its group and shared state dir. */
 function groupEnv(sessionId: string): Record<string, string> {
   const gctx = getGroupContext(sessionId);
   return { PI_REX_SUBAGENTS_GROUP: gctx.groupKey, PI_REX_SUBAGENTS_STATE_DIR: gctx.stateDir };
 }
 
+function parentSession(ctx: LaunchCtx): ParentSession {
+  const sessionId = ctx.sessionManager.getSessionId();
+  return {
+    sessionId,
+    sessionFile: ctx.sessionManager.getSessionFile() ?? null,
+    artifactDir: getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId),
+    cwd: ctx.cwd,
+    groupEnv: groupEnv(sessionId),
+    live: [...runningSubagents.values()],
+  };
+}
+
+const sandbox: Sandbox = { childExtensions: extConfig.childExtensions, apply: applySandboxToParts };
+
 /**
- * Launch a subagent: builds the command and launch script, then opens its Rex
- * block. Returns a RunningSubagent — does NOT watch it.
- *
- * Call watchSubagent() on the returned object to observe completion.
+ * Write a prepared run's script, open its pane and hold its slot. A director's
+ * script waits for commitWorker(). Doesn't watch it: see startWatching().
  */
+async function openRun({ worker, script, cwd }: PreparedRun, sessionId: string): Promise<RunningSubagent> {
+  let block: { blockId: string; layerId: string | null };
+  try {
+    mkdirSync(dirname(worker.launchScriptFile), { recursive: true });
+    writeFileSync(worker.launchScriptFile, script, { mode: 0o755 });
+    block = await spawnSubagentBlock(
+      getGroupContext(sessionId),
+      {
+        label: worker.name,
+        command: ["/bin/bash", worker.launchScriptFile],
+        cwd,
+        interactive: extConfig.launch.interactiveShell,
+      },
+      { name: worker.name },
+    );
+    persistSessionState();
+  } catch (error) {
+    if (worker.inbox) removeInbox(worker.inbox);
+    throw error;
+  }
+  const running: RunningSubagent = { ...worker, blockId: block.blockId, layerId: block.layerId };
+  runningSubagents.set(running.id, running);
+  if (running.director || running.cli !== "claude") persistSessionState();
+  return running;
+}
+
 async function launchSubagent(
   params: Static<typeof SubagentParams>,
   ctx: LaunchCtx,
   agentDefs: AgentDefinition,
   director?: Assignment,
 ): Promise<RunningSubagent> {
-  const startTime = Date.now();
-  const subagentName = params.name || params.agent || "subagent";
-  const id = director?.runId ?? Math.random().toString(16).slice(2, 10);
-
-  const effectiveModel = params.model ?? agentDefs?.model;
-  const effectiveTools = agentDefs?.tools;
-  const effectiveSkills = agentDefs?.skills;
-  const effectiveThinking = agentDefs?.thinking;
-  const effectiveInteractive = resolveEffectiveInteractive(params, agentDefs);
-
-  const sessionFile = ctx.sessionManager.getSessionFile();
+  const parent = parentSession(ctx);
+  const { sessionId, sessionFile } = parent;
   if (!sessionFile) throw new Error("No session file");
-  const sessionId = ctx.sessionManager.getSessionId();
-  const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
-
-  // Config dir and profile resolve as for a shared launch; only the working
-  // directory moves into an isolated workspace.
-  const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs);
-  const workspace = director?.workspace;
-  if (workspace) {
-    if (params.cwd || agentDefs?.cwd) throw new Error("An isolated worker cannot also set cwd");
-    if (agentDefs?.cli === "claude") throw new Error("Isolated workspaces are not supported for Claude Code agents");
-    checkWorkspace(workspace, { session: sessionId, owner: subagentName, taskId: director?.taskId });
-  }
-  const targetCwdForSession = workspace?.path ?? effectiveCwd ?? ctx.cwd;
-  assertAtRoot(director, targetCwdForSession, ctx.cwd);
-  assertOutsideWorkspaces(artifactDir, targetCwdForSession, workspace?.id);
-  const sessionDir = getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
-
-  // Generate a deterministic session file path for this subagent.
-  // This eliminates race conditions when multiple agents launch simultaneously —
-  // each agent knows exactly which file is theirs.
-  const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 23) + "Z";
-  const uuid = [
-    id,
-    Math.random().toString(16).slice(2, 10),
-    Math.random().toString(16).slice(2, 10),
-    Math.random().toString(16).slice(2, 6),
-  ].join("-");
-  const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
-
-  const launchBehavior = resolveLaunchBehavior(params, agentDefs);
-  const { inheritsConversationContext } = launchBehavior;
-
-  // Build the task message
-  // Only full-context fork mode inherits prior conversation state.
-  // Blank-session modes need the wrapper instructions and artifact-backed handoff.
-  const modeHint = agentDefs?.autoExit
-    ? "Complete your task autonomously. When you are finished, simply stop — your session ends automatically."
-    : "Complete your task. The user can interact with you at any time, and the session ends when the user exits the pane.";
-  const summaryInstruction = agentDefs?.autoExit
-    ? "Your FINAL assistant message should summarize what you accomplished."
-    : "Your FINAL assistant message (before the user exits) should summarize what you accomplished.";
-  // An agent with a non-empty subagent_agents list is granted the spawning
-  // toolset and may only spawn the listed agents (enforced via PI_SUBAGENT_ALLOWED).
-  const grantSpawning = !!(agentDefs?.subagentAgents && agentDefs.subagentAgents.length > 0);
-  const identity = agentDefs?.body ?? null;
-  const systemPromptMode = agentDefs?.systemPromptMode;
-  const identityInSystemPrompt = systemPromptMode && identity;
-  const roleBlock = identity && !identityInSystemPrompt ? `\n\n${identity}` : "";
-  const fullTask = inheritsConversationContext
-    ? params.task
-    : `${roleBlock}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
-
-  const scriptFile = join(
-    artifactDir,
-    "subagent-scripts",
-    `${safeFileName(subagentName || "subagent", "subagent")}-${id}.sh`,
-  );
-  const { exitCodeFile, pidFile } = runSidecars(artifactDir, id);
-
-  // ── Claude Code CLI path ──
-  if (agentDefs?.cli === "claude") {
-    const sentinelFile = `/tmp/pi-claude-${id}-done`;
-    const pluginDir = join(SUBAGENTS_DIR, "plugin");
-
-    const argv: string[] = [resolveExecutable("claude"), "--dangerously-skip-permissions"];
-    if (existsSync(pluginDir)) argv.push("--plugin-dir", pluginDir);
-    if (effectiveModel) argv.push("--model", effectiveModel);
-    if (agentDefs.body) argv.push("--append-system-prompt", agentDefs.body);
-    // Always pass the task as the prompt — even for resumed sessions,
-    // the caller's task is the follow-up instruction.
-    argv.push(params.task);
-
-    const script = buildLaunchScript({
-      header: [
-        `Claude Code subagent launch script for ${subagentName}`,
-        `Generated: ${new Date().toISOString()}`,
-      ],
-      env: { PI_CLAUDE_SENTINEL: sentinelFile, ...groupEnv(sessionId) },
-      path: process.env.PATH,
-      // Rex starts blocks in $HOME unless told otherwise; run where the parent runs.
-      cwd: effectiveCwd ?? ctx.cwd,
-      argv,
-      exitCodeFile,
-      pidFile,
-      gated: !!director,
-    });
-
-    const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd ?? ctx.cwd });
-
-    const running: RunningSubagent = {
-      id, director,
-      name: subagentName,
-      task: params.task,
-      agent: params.agent,
-      blockId: block.blockId,
-      layerId: block.layerId,
-      startTime,
-      sessionFile: subagentSessionFile,
-      launchScriptFile: scriptFile,
-      exitCodeFile,
-      pidFile,
-      cli: "claude",
-      sentinelFile,
-      interactive: effectiveInteractive,
-      registryDir: artifactDir,
-      statusState: createStatusState({
-        source: "claude",
-        startTimeMs: startTime,
-      }),
-    };
-
-    runningSubagents.set(id, running);
-    if (director) persistSessionState();
-    return running;
-  }
-
-  // ── Pi CLI path ──
-
-  const parts: string[] = [resolveExecutable("pi")];
-  parts.push("--session", subagentSessionFile);
-  parts.push("-e", join(SUBAGENTS_DIR, "subagent-done.ts"));
-
-  // Resolve the config dir the child sees: a target-local .pi/agent/ wins,
-  // else the propagated global dir. Captured once so the launch env and the
-  // resume snapshot agree.
-  const resolvedAgentDir =
-    localAgentDir && existsSync(localAgentDir)
-      ? localAgentDir
-      : process.env.PI_CODING_AGENT_DIR ?? null;
-
-  // Default-deny model: when an agent restricts its tools (or is granted the
-  // spawning toolset), we disable global extension discovery and re-enable only
-  // the extensions backing the whitelisted tools. Bare/fork spawns with no tool
-  // restriction keep their full default toolset and all global extensions.
-  const toolAllowlist = buildSubagentToolAllowlist(effectiveTools, { grantSpawning });
-
-  // Snapshot the fully-resolved sandbox beside the session file so a later
-  // `subagent_message({ name })` resume can replay the exact same
-  // restriction instead of relaunching pi with all global extensions + tools.
-  const loadout: SubagentLoadout = {
-    agent: params.agent ?? null,
-    toolAllowlist,
-    model: effectiveModel ?? null,
-    thinking: effectiveThinking ?? null,
-    systemPromptMode: systemPromptMode ?? null,
-    identity: identityInSystemPrompt ? identity : null,
-    spawnable: agentDefs?.subagentAgents ?? null,
-    autoExit: agentDefs?.autoExit ?? false,
-    cwd: targetCwdForSession,
-    agentDir: resolvedAgentDir,
-    childExtensions: toolAllowlist ? [...extConfig.childExtensions] : null,
-    ...(workspace ? { workspace: workspace.id } : {}),
-  };
-
-  // Apply model, identity, and the default-deny tool/extension restriction via
-  // the shared helper (same code path resume uses — they can't drift). Throws
-  // before anything is written when a listed tool has no backing extension.
-  applySandboxToParts(parts, loadout, { artifactDir, name: subagentName, runId: id });
-
-  if (launchBehavior.seededSessionMode) {
-    seedSubagentSessionFile({
-      mode: launchBehavior.seededSessionMode,
-      parentSessionFile: sessionFile,
-      childSessionFile: subagentSessionFile,
-      childCwd: targetCwdForSession,
-    });
-  }
-  writeSubagentLoadout(subagentSessionFile, loadout);
-
-  const activityFile = getSubagentActivityFile(artifactDir, id);
-  mkdirSync(dirname(activityFile), { recursive: true });
-
-  // Subagent identity + config dir propagation + spawn allowlist.
-  const env: Record<string, string> = {};
-  if (resolvedAgentDir) env.PI_CODING_AGENT_DIR = resolvedAgentDir;
-  if (grantSpawning && agentDefs?.subagentAgents) env.PI_SUBAGENT_ALLOWED = agentDefs.subagentAgents.join(",");
-  env.PI_SUBAGENT_NAME = subagentName;
-  if (params.agent) env.PI_SUBAGENT_AGENT = params.agent;
-  if (agentDefs?.autoExit) env.PI_SUBAGENT_AUTO_EXIT = "1";
-  env.PI_SUBAGENT_SESSION = subagentSessionFile;
-  env.PI_SUBAGENT_ID = id;
-  env.PI_SUBAGENT_ACTIVITY_FILE = activityFile;
-  const { inbox, env: inboxEnv } = openInbox(
-    artifactDir, id, sessionId, { name: subagentName, sessionFile: subagentSessionFile, exitCodeFile, pidFile, launchScriptFile: scriptFile }, director,
-  );
-  Object.assign(env, inboxEnv, groupEnv(sessionId));
-
-  // Pass task and skill prompts to the sub-agent.
-  // Only full-context fork mode gets a direct task argument because it already
-  // inherits the parent conversation. Blank-session modes use artifact-backed
-  // handoff so the wrapper instructions arrive as the initial user message.
-  let taskArg: string;
-  if (launchBehavior.taskDelivery === "direct") {
-    taskArg = fullTask;
-  } else {
-    const artifactName = `context/${safeFileName(subagentName, "subagent")}-${id}.md`;
-    const artifactPath = join(artifactDir, artifactName);
-    mkdirSync(dirname(artifactPath), { recursive: true });
-    writeFileSync(artifactPath, fullTask, "utf8");
-    taskArg = `@${artifactPath}`;
-  }
-
-  for (const promptArg of buildPiPromptArgs({
-    effectiveSkills,
-    taskDelivery: launchBehavior.taskDelivery,
-    taskArg,
-  })) {
-    parts.push(promptArg);
-  }
-
-  const script = buildLaunchScript({
-    header: [
-      `Subagent launch script for ${subagentName}`,
-      `Generated: ${new Date().toISOString()}`,
-      `Session: ${subagentSessionFile}`,
-    ],
-    env,
-    path: process.env.PATH,
-    cwd: targetCwdForSession,
-    argv: parts,
-    exitCodeFile,
-    pidFile,
-    gated: !!director,
-    workspace,
-  });
-
-  const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: targetCwdForSession })
-    .catch((error) => {
-      removeInbox(inbox);
-      throw error;
-    });
-
-  const running: RunningSubagent = {
-    id, director,
-    name: subagentName,
-    task: params.task,
-    agent: params.agent,
-    blockId: block.blockId,
-    layerId: block.layerId,
-    startTime,
-    sessionFile: subagentSessionFile,
-    launchScriptFile: scriptFile,
-    exitCodeFile,
-    pidFile,
-    activityFile,
-    inbox,
-    interactive: effectiveInteractive,
-    registryDir: artifactDir,
-    statusState: createStatusState({
-      source: "pi",
-      startTimeMs: startTime,
-    }),
-  };
-
-  runningSubagents.set(id, running);
-  persistSessionState();
-  return running;
+  return openRun(prepareLaunch(params, agentDefs, director, { ...parent, sessionFile }, sandbox), sessionId);
 }
 
 /**
@@ -3384,8 +2716,12 @@ function registerAskUserQuestion(pi: ExtensionAPI): void {
 }
 
 export const __test__ = {
-  checkResumeWorkspace,
-  assertOutsideWorkspaces,
+  checkResumeWorkspace: (
+    entry: NameRegistryEntry, loadout: SubagentLoadout, assignment: Assignment | undefined,
+    run: { session: string; owner: string; artifactDir: string; cwd: string },
+  ) => checkResumeWorkspace(entry, loadout, assignment, { ...run, live: runningSubagents.values() }),
+  assertOutsideWorkspaces: (artifactDir: string, cwd: string, own?: string) =>
+    assertOutsideWorkspaces(artifactDir, cwd, runningSubagents.values(), own),
   resetGroupContext() {
     groupContext = null;
     groupSessionId = null;
@@ -4152,11 +3488,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // ── Resume a finished session by name ──
         const message = params.message;
         const name = requestedName; // identity preservation: the resumed run reclaims its name
-        const { autoExit, interactive } = resolveResumeLaunchBehavior();
-        const startTime = Date.now();
         const assignment = scheduled ?? director?.claim(name, true);
         if (reservedNames.has(name)) throw new Error(`Worker ${name} is already starting`);
-        const id = assignment?.runId ?? Math.random().toString(16).slice(2, 10);
 
         // Resolve the name to its session file via this session's registry.
         const parentArtifactDir = getArtifactDir(
@@ -4224,109 +3557,28 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
+        let prepared: PreparedRun;
         try {
-          checkResumeWorkspace(entry, loadout, assignment, {
-            session: ctx.sessionManager.getSessionId(),
-            owner: name,
-            artifactDir: parentArtifactDir,
-            cwd: ctx.cwd,
-          });
-        } catch (err: any) {
-          const msg = err?.message ?? String(err);
-          return { content: [{ type: "text" as const, text: msg }], details: { error: msg } };
+          prepared = prepareResume(
+            { name, message, entry, loadout, scheduled: !!scheduled }, assignment, parentSession(ctx), sandbox,
+          );
+        } catch (err) {
+          if (!(err instanceof LaunchRefused)) throw err;
+          return { content: [{ type: "text" as const, text: err.message }], details: { error: err.message } };
         }
-
-        const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
-
-        // Record entry count before resuming so we can extract new messages.
-        // Count lines cheaply (no per-line JSON.parse) so resuming a large
-        // transcript doesn't block the UI.
-        const entryCountBefore = countSessionEntryLines(sessionPath);
-
-        const sessionId = ctx.sessionManager.getSessionId();
-        const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
-        const gctx = getGroupContext(sessionId);
-
-        // Build pi resume command (raw argv; quoted when the script is written).
-        const parts = [resolveExecutable("pi"), "--session", sessionPath];
-        // Load subagent-done extension so the agent can self-terminate if needed
-        parts.push("-e", join(SUBAGENTS_DIR, "subagent-done.ts"));
-
-        // Replay the model, identity, and default-deny tool/extension sandbox.
-        try {
-          applySandboxToParts(parts, loadout, { artifactDir, name, runId: id });
-        } catch (err: any) {
-          const msg = err?.message ?? String(err);
-          return { content: [{ type: "text" as const, text: msg }], details: { error: msg } };
-        }
-
-        const activityFile = getSubagentActivityFile(artifactDir, id);
-        mkdirSync(dirname(activityFile), { recursive: true });
-
-        let resumeMsgFile: string | undefined;
-        if (params.message) {
-          resumeMsgFile = join(artifactDir, "subagent-resume", `${safeFileName(name, "resume")}-${id}.md`);
-          mkdirSync(dirname(resumeMsgFile), { recursive: true });
-          writeFileSync(resumeMsgFile, message, "utf8");
-          parts.push(`@${resumeMsgFile}`);
-        }
-
-        // Replay the snapshot's config dir + spawn whitelist so the resumed
-        // process resolves the same agents/extensions and keeps the same
-        // nested-spawn restriction it originally ran with.
-        const env: Record<string, string> = {};
-        const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
-        if (resumeAgentDir) env.PI_CODING_AGENT_DIR = resumeAgentDir;
-        if (loadout.spawnable && loadout.spawnable.length > 0) env.PI_SUBAGENT_ALLOWED = loadout.spawnable.join(",");
-        if (loadout.agent) env.PI_SUBAGENT_AGENT = loadout.agent;
-        env.PI_SUBAGENT_NAME = name;
-        env.PI_SUBAGENT_SESSION = sessionPath;
-        env.PI_SUBAGENT_ID = id;
-        env.PI_SUBAGENT_ACTIVITY_FILE = activityFile;
-        if (autoExit) env.PI_SUBAGENT_AUTO_EXIT = "1";
-        const { exitCodeFile, pidFile } = runSidecars(artifactDir, id);
-        const launchScriptFile = join(
-          artifactDir,
-          "subagent-scripts",
-          `${safeFileName(name, "resume")}-resume-${id}.sh`,
-        );
-        const { inbox, env: inboxEnv } = openInbox(
-          artifactDir, id, sessionId, {
-            name, sessionFile: sessionPath, exitCodeFile, pidFile, launchScriptFile,
-            ...(scheduled ? {} : { resumedWith: message.trim(), entriesBefore: entryCountBefore }), // the board tracks scheduled ones
-          }, assignment,
-        );
-        Object.assign(env, inboxEnv, groupEnv(sessionId));
-        const script = buildLaunchScript({
-          header: [
-            `Subagent resume script for ${name}`,
-            `Generated: ${new Date().toISOString()}`,
-            `Session: ${sessionPath}`,
-            ...(resumeMsgFile ? [`Resume message file: ${resumeMsgFile}`] : []),
-          ],
-          env,
-          path: process.env.PATH,
-          // Resume in the subagent's original cwd so its tools operate where they did before.
-          cwd: loadout.cwd ?? ctx.cwd,
-          argv: parts,
-          exitCodeFile,
-          pidFile,
-          gated: !!assignment,
-          workspace: assignment?.workspace,
-        });
 
         // Hold the name across both awaits, so no other launch can write this transcript.
-        let block: { blockId: string; layerId: string | null };
+        let running: RunningSubagent;
+        const sessionId = ctx.sessionManager.getSessionId();
         reservedNames.add(name);
         try {
           const stale = failedSubagents.get(name);
           if (stale) {
             failedSubagents.delete(name);
-            await closeSubagentBlock(gctx, stale.blockId).catch(() => {});
+            await closeSubagentBlock(getGroupContext(sessionId), stale.blockId).catch(() => {});
           }
-          block = await openSubagentBlock({ sessionId, name, scriptFile: launchScriptFile, script, cwd: loadout.cwd ?? ctx.cwd });
+          running = await openRun(prepared, sessionId);
         } catch (err: any) {
-          removeInbox(inbox);
           const msg = `Failed to open a Rex pane to resume "${name}": ${err?.message ?? String(err)}`;
           return { content: [{ type: "text" as const, text: msg }], details: { error: msg } };
         } finally {
@@ -4334,36 +3586,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           director?.wake();
         }
 
-        // Register as a running subagent for widget tracking
-        const running: RunningSubagent = {
-          id, director: assignment,
-          name,
-          task: message,
-          agent: loadout.agent ?? undefined,
-          blockId: block.blockId,
-          layerId: block.layerId,
-          startTime,
-          sessionFile: sessionPath,
-          launchScriptFile,
-          exitCodeFile,
-          pidFile,
-          activityFile,
-          interactive,
-          entryCountBefore,
-          resumedSessionId,
-          inbox,
-          registryDir: parentArtifactDir,
-          statusState: createStatusState({
-            source: "pi",
-            startTimeMs: startTime,
-          }),
-        };
-        runningSubagents.set(id, running);
-        persistSessionState();
         // The new run owns the entry now; the previous outcome no longer applies.
-        markNameResumed(parentArtifactDir, name, { runId: id, startedAt: startTime, sessionFile: sessionPath });
+        markNameResumed(parentArtifactDir, name, { runId: running.id, startedAt: running.startTime, sessionFile: sessionPath });
 
-        if (!_signal?.aborted) reportedMessages.add(id);
+        if (!_signal?.aborted) reportedMessages.add(running.id);
         commitWorker(running);
         // Fire-and-forget watcher; the result is steered back when it ends.
         startWatching(pi, running);
@@ -4371,11 +3597,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         return {
           content: [{ type: "text", text: `Session "${name}" resumed.` }],
           details: {
-            id,
+            id: running.id,
             name,
-            sessionId: resumedSessionId,
+            sessionId: running.resumedSessionId,
             sessionFile: sessionPath,
-            launchScriptFile,
+            launchScriptFile: running.launchScriptFile,
             status: "started",
           },
         };
