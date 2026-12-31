@@ -30,7 +30,7 @@ export default function (pi: ExtensionAPI) {
       record(cwd, { kind: "confirm", title, message });
       return confirm(title, message, opts);
     };
-    record(cwd, { kind: "start", reason: event.reason });
+    record(cwd, { kind: "start", reason: event.reason, pid: process.pid });
   });
   pi.on("agent_start", (_event, ctx) => record(ctx.cwd, { kind: "busy" }));
   pi.on("agent_settled", (_event, ctx) => record(ctx.cwd, { kind: "idle" }));

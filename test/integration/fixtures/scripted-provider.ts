@@ -23,7 +23,7 @@ export interface WorkerScript {
   paths: string[];
   /** Used once a user message contains `marker`. */
   correction?: { marker: string; command: string };
-  /** Reject the request after the command with this message, so the run fails. */
+  /** Reject the request after the command with this message, so the run fails. A corrected run succeeds. */
   fail?: string;
 }
 
@@ -139,12 +139,13 @@ export class ScriptedProvider {
     if (!worker) throw new Error(`No worker script matches: ${userText.slice(0, 300)}`);
 
     const { correction } = worker;
-    const command = correction && userText.includes(correction.marker) ? correction.command : worker.command;
+    const corrected = !!correction && userText.includes(correction.marker);
+    const command = corrected ? correction.command : worker.command;
     const lastUser = messages.findLastIndex((m) => m.role === "user");
     const output = messages.slice(lastUser + 1).find((m) => m.role === "tool");
     if (!output) return { calls: [{ id: `call_w${messages.length}`, name: "bash", args: { command } }] };
 
-    if (worker.fail) return { failure: worker.fail };
+    if (worker.fail && !corrected) return { failure: worker.fail };
 
     const report = {
       taskId: worker.taskId,

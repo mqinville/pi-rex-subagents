@@ -5,6 +5,7 @@
  */
 import { it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -104,14 +105,41 @@ export class DirectorSession {
     await this.launchParent(["--session-id", this.sessionId]);
   }
 
-  async restart(): Promise<void> {
+  /**
+   * End the parent process and resume its session in a new one: with /quit, or
+   * with SIGKILL for `crash`. `whileDown` runs while there is no parent.
+   */
+  async restart({ crash = false, whileDown }: { crash?: boolean; whileDown?: () => Promise<void> } = {}): Promise<void> {
     const root = join(this.agentDir, "sessions");
     const file = readdirSync(root, { recursive: true, encoding: "utf8" }).find(f => f.endsWith(`_${this.sessionId}.jsonl`));
     assert.ok(file, "parent transcript is on disk");
-    await this.send("/quit");
+    if (crash) process.kill(this.parentPid(), "SIGKILL");
+    else await this.send("/quit");
     await waitFor(() => existsSync(this.file("parent.code")), WAIT, "parent pi to exit");
-    assert.equal(this.content("parent.code"), "0");
+    assert.equal(this.content("parent.code"), crash ? "137" : "0");
+    await whileDown?.();
     await this.launchParent(["--session", join(root, file)]);
+  }
+
+  /**
+   * The parent pi's process, safe to signal: it reported this PID itself, and
+   * it still descends from the launch script in this test's own directory.
+   * Killing pi and not the script keeps the pane, which Rex would close.
+   */
+  private parentPid(): number {
+    const ps = (field: string, pid: number) =>
+      execFileSync("ps", ["-ww", "-o", `${field}=`, "-p", String(pid)], { encoding: "utf8" }).trim();
+    const pid: unknown = this.probe("start").at(-1)?.pid;
+    const launcher = Number(this.content("parent.pid"));
+    for (const value of [pid, launcher]) {
+      assert.ok(Number.isSafeInteger(value) && (value as number) > 1 && value !== process.pid, `not a parent PID: ${value}`);
+    }
+    assert.equal(ps("command", launcher), `/bin/bash ${this.file("parent.sh")}`, "the launch script is this test's");
+    let ancestor = pid as number;
+    for (let i = 0; i < 4 && ancestor > 1 && ancestor !== launcher; i++) ancestor = Number(ps("ppid", ancestor));
+    assert.equal(ancestor, launcher, `process ${pid} was started by this test's launch script`);
+    assert.notEqual(pid, launcher, "pi itself, not its launch script");
+    return pid as number;
   }
 
   private async launchParent(sessionArgs: string[]): Promise<void> {
