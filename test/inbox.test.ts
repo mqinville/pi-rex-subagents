@@ -7,7 +7,7 @@ import { afterEach, describe, it, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
-  appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -401,6 +401,7 @@ describe("retry and duplicates", () => {
     s.boundary(worker);
     assert.deepEqual(s.texts(), ["once"]);
     assert.ok(s.files().includes("refused:duplicate"));
+    assert.deepEqual(settleInbox(s.dir, s.probe), []);
   });
 
   it("survives /reload of the worker between accepting and reading", async (t) => {
@@ -416,6 +417,21 @@ describe("retry and duplicates", () => {
     assert.deepEqual(s.texts(), ["keep me"]);
     next.reconcile();
     assert.equal(s.state(id).state, "read");
+  });
+
+  it("does not send again what pi may still take", async (t) => {
+    const { s, worker } = idleWorker(t);
+    s.rejects = true;
+    const { id } = await s.post("slow");
+    await pause(10);
+    const now = Date.now;
+    t.after(() => { Date.now = now; });
+    Date.now = () => now() + 61_000;
+    worker.reconcile();
+    const retry = await s.post("slow");
+    assert.deepEqual([retry.id, retry.state, retry.repeated], [id, "uncertain", true]);
+    s.persist({ type: "custom_message", customType: INBOX_ENTRY, content: "slow", details: { id } });
+    assert.equal(s.state(id).state, "read", "and it did");
   });
 
   it("reports a message pi never took, instead of sending it again", async (t) => {
@@ -518,6 +534,14 @@ describe("shutdown, crashes and recovery", () => {
     assert.deepEqual(s.files(), ["withdrawn"]);
 
     assert.equal(servingProcessAlive(s.dir), true);
+    const { TZ } = process.env;
+    process.env.TZ = "Pacific/Auckland"; // the laptop has travelled
+    try {
+      assert.equal(servingProcessAlive(s.dir), true);
+    } finally {
+      if (TZ === undefined) delete process.env.TZ;
+      else process.env.TZ = TZ;
+    }
     writeFileSync(join(s.dir, "hello.json"), JSON.stringify({ v: 1, instance: `${process.pid}-1000` }));
     assert.equal(servingProcessAlive(s.dir), false, "the PID was reused");
     rmSync(join(s.dir, "hello.json"));
@@ -539,6 +563,16 @@ describe("shutdown, crashes and recovery", () => {
     rmSync(s.dir, { recursive: true });
     assert.equal(s.state(randomUUID()).state, "uncertain");
     assert.deepEqual(settleInbox(s.dir, s.probe), []);
+  });
+
+  it("a refusal nobody was told about is reported at the end, one that was returned is not", async (t) => {
+    const s = setup(t);
+    const queued = await s.post("wrong run", {}, { run: "r0" });
+    assert.equal(queued.state, "queued");
+    s.serve();
+    assert.deepEqual(s.files(), ["refused:identity"]);
+    assert.equal((await s.post("wrong too", {}, { run: "r0" })).reason, "identity");
+    assert.deepEqual(settleInbox(s.dir, s.probe).map((m) => [m.id, m.state]), [[queued.id, "failed"]]);
   });
 
   it("nothing is sent to a process that has ended", async (t) => {
@@ -599,13 +633,44 @@ describe("interrupts", () => {
     assert.deepEqual(s.sent, []);
   });
 
+  it("a message accepted while pi waits to retry a failed run does not undo stopping the retry", async (t) => {
+    const s = setup(t);
+    const worker = s.serve();
+    worker.runStarted();
+    s.idle = false;
+    worker.runEnded(false); // provider error; pi will retry
+    await s.post("during backoff");
+    worker.runStarted();
+    worker.runEnded(true);
+    s.idle = true;
+    assert.equal(worker.settled(true), false);
+  });
+
+  it("a wake from before the stop does not undo it", async (t) => {
+    const s = setup(t);
+    const worker = s.serve();
+    worker.runStarted();
+    s.idle = false;
+    await s.post("x");
+    worker.shutdown("reload"); // no scan may see the wake before the stop does
+    writeFileSync(join(s.dir, "wake"), "");
+    utimesSync(join(s.dir, "wake"), new Date(Date.now() - 1000), new Date(Date.now() - 1000));
+    const next = s.serve("reload");
+    next.runStarted();
+    s.idle = true;
+    writeFileSync(join(s.dir, "wake"), "");
+    utimesSync(join(s.dir, "wake"), new Date(Date.now() - 1000), new Date(Date.now() - 1000));
+    assert.equal(next.settled(true), false);
+    await pause(1100);
+    assert.deepEqual(s.sent, []);
+  });
+
   it("stays stopped across a /reload of the worker", async (t) => {
     const s = setup(t);
     const worker = s.serve();
     worker.runStarted();
     s.idle = false;
     await s.post("parked");
-    s.persist({ type: "message", message: { role: "assistant", stopReason: "aborted" } });
     worker.runEnded();
     s.idle = true;
     worker.settled(true);
@@ -641,6 +706,22 @@ describe("interrupts", () => {
     assert.equal((await s.post("one more")).reason, "full");
     await pause(1100);
     assert.equal(s.texts().length, 1 + MAX_PENDING);
+  });
+
+  it("a message sent while a stopped tool is still ending starts a turn, instead of being read by the dying run", async (t) => {
+    const s = setup(t);
+    const worker = s.serve();
+    worker.runStarted();
+    s.idle = false;
+    await s.post("before");
+    s.aborted = true;
+    await s.post("after the stop");
+    assert.equal(s.boundary(worker), undefined, "pi calls this turn completed");
+    worker.runEnded(true);
+    s.idle = true;
+    s.aborted = false;
+    assert.equal(worker.settled(true), true);
+    assert.deepEqual(s.sent, [{ text: "before", turn: false }, { text: "after the stop", turn: true }]);
   });
 
   it("an aborted or failed turn does not take messages", async (t) => {
@@ -911,6 +992,52 @@ describe("the parent's side", () => {
     assert.equal(parentApi.lostOutcome(r.artifacts, r.s.session, "deploy"), undefined, "now it knows");
     r.prune();
     assert.ok(!existsSync(r.dir));
+  });
+
+  it("remembers what a run was resumed with, once the conversation has it", (t) => {
+    const r = endedRun(t);
+    createInbox(r.dir, { ...r.run, resumedWith: "carry \"on\"", entriesBefore: 1 });
+    const lost = () => parentApi.lostOutcome(r.artifacts, r.s.session, "carry \"on\"");
+    assert.equal(lost(), undefined, "it ended before reading it: resuming again is right");
+    r.s.persist({ type: "message", message: { role: "user", content: [{ type: "text", text: "<file name=\"x\">\ncarry \"on\"\n</file>" }] } });
+    r.finish();
+    assert.equal(lost(), "r1");
+    r.entries.push({ type: "message", message: { role: "toolResult", details: { id: "r1", status: "started" } } });
+    assert.equal(lost(), undefined);
+    r.prune();
+    assert.ok(!existsSync(r.dir));
+  });
+
+  it("an outcome that was returned but not saved yet still needs the inbox", (t) => {
+    const r = endedRun(t);
+    r.put(1, "read", "x");
+    r.finish();
+    assert.ok(existsSync(r.dir), "the parent may crash before the tool result is saved");
+  });
+
+  it("knows a process that still writes the conversation of a run that was given up", (t) => {
+    const r = endedRun(t);
+    assert.equal(parentApi.survivingRun(r.artifacts, r.s.session), undefined);
+    writeFileSync(join(r.dir, "hello.json"), JSON.stringify({ v: 1, instance: processInstance() }));
+    assert.equal(parentApi.survivingRun(r.artifacts, r.s.session), "r1");
+    assert.equal(parentApi.survivingRun(r.artifacts, "/another.jsonl"), undefined);
+    assert.equal(parentApi.workerAlive({ ...r.run, inbox: r.dir }), true, "its launch script is gone, pi is not");
+  });
+
+  it("an interrupt whose call was aborted while it waited does nothing", async (t) => {
+    const s = setup(t);
+    const run = running(s, { statusState: createStatusState({ source: "pi", startTimeMs: 0 }) });
+    let release = () => {};
+    const first = parentApi.inOrder(run, () => new Promise<void>((r) => { release = r; }));
+    const abort = new AbortController();
+    let escapes = 0;
+    const interrupt = parentApi.handleSubagentInterrupt({ name: "w" }, { signal: abort.signal, deps: { sendEscape: async () => { escapes++; } } });
+    await pause(1);
+    abort.abort();
+    release();
+    await first;
+    assert.match((await interrupt).details.error, /Nothing was sent/);
+    assert.equal(escapes, 0);
   });
 
   it("keeps the inbox of a process that still runs, although its run was given up", (t) => {

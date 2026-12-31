@@ -34,7 +34,7 @@ How `subagent_message`, `subagent_interrupt` and picker answers reach a running 
 
 If a run ends with messages it never read, you get a note naming them, followed by the run's result. `subagent_status` shows messages that are waiting.
 
-**The same text again** while the first is unread, or when the first call was cut off before you learned its outcome (abort, crash, restart), is recognized as the same message and not sent twice, even if the run has ended since. Once you were told the outcome, the same text is a new instruction.
+**The same text again** while the first is unread, or when the first call was cut off before you learned its outcome (abort, crash, restart), is recognized as the same message and not sent twice, even if the run has ended since. The same goes for the message a finished subagent was resumed with. Once you were told the outcome, the same text is a new instruction.
 
 **Stopping.** After an interrupt or Escape, messages that were accepted but not read wait with the subagent, also across a `/reload` in its pane. The next message lets it continue; they go first, in the same turn. An interrupt and the messages around it are handled one at a time.
 
@@ -53,9 +53,12 @@ Does not hold:
 - **No exactly-once execution.** Reading happens at most once; what the model does with it, and whether a killed turn had side effects, is not tracked.
 - **No protection from power loss.** pi does not flush its transcript to disk, and neither does this.
 - **A repeated text from a nested tool call** (a tool calling `subagent_message`) can be taken for the earlier one, once, after a restart, because pi doesn't keep such results. You are told it was not sent.
-- If pi takes over a minute to start a turn it was asked for while looking idle, the message is reported as uncertain, although it may still be read.
-- Records of ended runs are kept for at most 24 hours. A cut-off call repeated later than that is sent again.
+- If pi takes over a minute to start a turn it was asked for while looking idle (another extension holding up `agent_settled`), the message is reported as uncertain, although it may still be read.
+- Records of ended runs are kept until their outcome is in the parent's transcript, for a week at most, and are only cleared while that session is used. A cut-off call repeated later than that is sent again.
+- If a question is answered in the pane and the next one asked in the moment before the parent's picker opens, the picker can show the first and answer the second.
 - The inbox is private to your user, not to a process. Any program running as you, such as a worker with a shell, can write there, as it can to transcripts.
+
+A finished subagent is not resumed while its previous process still runs, for example in the minute Rex keeps a closed pane for undo: two processes would write one session.
 
 ## Older subagents and Claude Code
 
@@ -108,7 +111,7 @@ In this machine's own history, completed resumed runs took a median of 219 s (n 
 9. Nothing may be awaited between `inbox.settled()` and `inbox.close()` in `subagent-done.ts` (#8).
 10. No fallback from the inbox to the terminal (#8).
 
-**What survives.** Parent reload or restart: running state with the inbox flag, inbox files, registry, board, receipts. In memory only: `runningSubagents`, reported ids (rebuilt from the parent's transcript), send order. Worker `/reload`: accepted files, the open question (`<session>.asking`), the stop (from the transcript). Worker exit: the transcript.
+**What survives.** Parent reload or restart: running state with the inbox flag, inbox files, registry, board, receipts. In memory only: `runningSubagents`, reported ids (rebuilt from the parent's transcript), send order. Worker `/reload`: accepted files, the open question (`<session>.asking`), the stop (`parked`). Worker exit: the transcript.
 
 **Assumptions about pi 1.11** to recheck on updates: `turn_end` and `agent_before_settle` persist returned entries before the next request; `isIdle()` is false during runs and compaction; runs asked for during `agent_settled` start after all handlers; transcript writes are synchronous.
 
@@ -118,4 +121,4 @@ In this machine's own history, completed resumed runs took a median of 219 s (n 
 
 **Worth stressing.** Many workers messaged at once under load; random SIGKILL of parent and worker around accept, turn end and exit, checking each id in the transcript; `/reload` in both panes at the same moment; an extension with a slow `agent_settled` handler; interrupts racing normal completion.
 
-**Look closely at.** Liveness for director slots still judges the launch script (`launchProcessAlive`), not pi. Ordinary results are still delivered at best effort if the parent crashes. `messageReported` depends on the shape of tool results in pi's transcript. `transcriptMessages` reads the whole session file. The Escape key is still sent through Rex.
+**Look closely at.** `workerAlive` (launch script or pi) guards slots, reattachment and resume. Ordinary results are still delivered at best effort if the parent crashes. `messageRecorded` depends on the shape of tool results in pi's transcript. `transcriptMessages` reads the whole session file. The Escape key is still sent through Rex.

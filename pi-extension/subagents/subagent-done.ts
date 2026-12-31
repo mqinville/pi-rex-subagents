@@ -353,7 +353,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_end", (event) => {
     lastRunMessages = (event as any).messages as any[] | undefined;
     recorder.agentEndWaiting();
-    inbox?.runEnded();
+    inbox?.runEnded(lastRunMessages?.findLast((m) => m?.role === "assistant")?.stopReason === "aborted");
   });
 
   // Last boundary before settling: a message accepted since the last turn continues this run.

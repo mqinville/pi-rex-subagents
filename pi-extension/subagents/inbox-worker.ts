@@ -12,7 +12,8 @@
  * the last look at the inbox and the decision to exit.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { statSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { join } from "node:path";
 import {
   claimInbox, closeInbox, INBOX_ENTRY, listInbox, moveMessage, processInstance, readMessage, samePath, takeWake,
   type InboxAddress, type InboxFile, type InboxMessage, type RefusalReason,
@@ -30,7 +31,7 @@ const REJECTED_MS = 60_000;
 interface Held {
   file: InboxFile;
   message: InboxMessage;
-  /** Accepted after the current run was aborted, so meant for after it. */
+  /** Accepted after the latest run was stopped or had settled, so meant for after it. */
   late: boolean;
 }
 
@@ -55,11 +56,14 @@ export class InboxWorker {
   #serving = false;
   /** pi has begun its first task; before that, a message would replace it. */
   #started = false;
-  /** Stopped by Escape: held messages wait for the next one, or for the user. */
+  /** Stopped by Escape: held messages wait for the next one, or for the user. Kept in a file for /reload. */
   #parked = false;
   /** Told to continue while the stop was still taking effect. */
   #woken = false;
-  #runEnded = true;
+  /** When the latest run was stopped. A wake from before that is obsolete. */
+  #stoppedAt = 0;
+  /** The latest run was stopped or has settled. Between a failed run and its retry it is neither. */
+  #over = false;
   #shown: string | undefined;
   #timer: NodeJS.Timeout | undefined;
   #watcher: FSWatcher | undefined;
@@ -79,7 +83,10 @@ export class InboxWorker {
 
   start(ctx: ExtensionContext, reason: string): void {
     this.#ctx = ctx;
-    if (reason !== "startup") this.#started = true;
+    if (reason !== "startup") {
+      this.#started = true;
+      this.#over = ctx.isIdle();
+    }
     try {
       this.#cwd = { path: process.cwd(), ino: statSync(process.cwd()).ino };
       if (!claimInbox(this.#dir)) return; // another process serves this run
@@ -89,7 +96,7 @@ export class InboxWorker {
         const message = file.state === "accepted" ? readMessage(this.#dir, file.file) : null;
         if (message) this.#held.push({ file, message, late: false });
       }
-      this.#parked = reason === "reload" && this.#wasStopped();
+      this.#parked = existsSync(join(this.#dir, "parked"));
       this.#watcher = watch(this.#dir, () => this.#wake());
       this.#watcher.on("error", () => {});
       this.#watcher.unref();
@@ -101,19 +108,30 @@ export class InboxWorker {
 
   runStarted(): void {
     this.#started = true;
-    this.#parked = false;
+    this.#park(false);
     this.#woken = false;
-    this.#runEnded = false;
+    this.#over = false;
+    this.#stoppedAt = 0;
+    for (const held of this.#held) held.late = false;
+    this.#ctx?.signal?.addEventListener("abort", () => this.#stop(), { once: true });
   }
 
-  runEnded(): void {
-    this.#runEnded = true;
+  /** A low-level run ended. pi may still retry it, unless it was stopped. */
+  runEnded(aborted: boolean): void {
+    if (aborted) this.#stop();
+  }
+
+  #stop(): void {
+    this.#over = true;
+    this.#stoppedAt ||= Date.now();
   }
 
   /** Entries to add at a completed turn boundary, or undefined. */
   boundary<T extends { outcome?: string; entries?: readonly any[] }>(event: T) {
     this.#scan();
-    if (event.outcome !== "completed" || !this.#here()) return undefined;
+    // A turn whose tool was stopped still counts as completed, but pi makes no
+    // further request: messages would be read and never acted on.
+    if (event.outcome !== "completed" || this.#over || this.#ctx?.signal?.aborted || !this.#here()) return undefined;
     const batch = this.#take();
     if (batch.length === 0) return undefined;
     return { entries: [...(event.entries ?? []), ...batch.map((m) => ({ type: "custom_message" as const, ...m }))], continue: true };
@@ -125,10 +143,11 @@ export class InboxWorker {
    * session must not exit.
    */
   settled(aborted: boolean): boolean {
-    this.#runEnded = true;
+    if (aborted) this.#stop();
     this.#scan();
+    this.#over = true;
     this.#reconcile();
-    if (aborted) this.#parked = !this.#woken && !this.#held.some((h) => h.late);
+    if (aborted) this.#park(!this.#woken && !this.#held.some((h) => h.late));
     this.#show();
     return this.#pump() || this.#sent.size > 0;
   }
@@ -167,14 +186,17 @@ export class InboxWorker {
     } catch {} // a stale ctx, or the inbox is gone
   }
 
-  /** The last thing in the conversation is an aborted reply. */
-  #wasStopped(): boolean {
-    const last: any = this.#ctx!.sessionManager.getEntries().findLast((e: any) => e.type === "message");
-    return last?.message?.role === "assistant" && last.message.stopReason === "aborted";
+  #park(parked: boolean): void {
+    if (parked === this.#parked) return;
+    this.#parked = parked;
+    try {
+      if (parked) writeFileSync(join(this.#dir, "parked"), "", { mode: 0o600 });
+      else rmSync(join(this.#dir, "parked"), { force: true });
+    } catch {}
   }
 
   /** What arrives now comes after the stop of the latest run, if it was stopped. */
-  #afterRun = () => this.#started && (this.#runEnded || !!this.#ctx?.signal?.aborted);
+  #afterRun = () => this.#started && (this.#over || !!this.#ctx?.signal?.aborted);
 
   /** The conversation on screen is the one this run was launched for. */
   #here = () => samePath(this.#ctx?.sessionManager.getSessionFile(), this.#me.session);
@@ -211,9 +233,10 @@ export class InboxWorker {
     } catch {
       return;
     }
-    if (takeWake(this.#dir) && this.#afterRun()) {
+    const wake = takeWake(this.#dir);
+    if (wake !== undefined && this.#afterRun() && wake >= this.#stoppedAt) {
       this.#woken = true;
-      this.#parked = false;
+      this.#park(false);
     }
     if (!files.some((f) => f.state === "new")) return this.#show();
     const read = this.#inConversation();
@@ -231,7 +254,7 @@ export class InboxWorker {
       const late = this.#afterRun();
       this.#held.push({ file: { ...file, file: file.file.replace(/new$/, "accepted"), state: "accepted" }, message: message!, late });
       this.#hooks.accepted();
-      if (late) this.#parked = false;
+      if (late) this.#park(false);
     }
     this.#show();
   }

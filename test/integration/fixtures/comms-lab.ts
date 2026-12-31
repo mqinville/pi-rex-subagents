@@ -106,6 +106,8 @@ export class CommsLab {
   readonly sessionId = `lab${Date.now().toString(36)}`;
   /** Messages the extension sent to the parent conversation. */
   readonly sent: Array<{ at: number; message: any; options: any }> = [];
+  /** The parent's transcript: tool results and extension messages. Survives a restart. */
+  readonly entries: any[] = [];
   readonly notices: string[] = [];
   readonly tools = new Map<string, any>();
   private handlers = new Map<string, Function[]>();
@@ -148,7 +150,7 @@ export class CommsLab {
         getSessionFile: () => parentFile,
         getSessionId: () => this.sessionId,
         getSessionDir: () => join(this.agentDir, "sessions"),
-        getBranch: () => [], getEntries: () => [],
+        getBranch: () => this.entries, getEntries: () => this.entries,
       },
     };
     await this.load();
@@ -161,7 +163,10 @@ export class CommsLab {
     const api: any = {
       on: (event: string, fn: Function) => this.handlers.set(event, [...(this.handlers.get(event) ?? []), fn]),
       registerTool: (tool: any) => this.tools.set(tool.name, tool),
-      sendMessage: (message: any, options: any) => this.sent.push({ at: Date.now(), message, options }),
+      sendMessage: (message: any, options: any) => {
+        this.sent.push({ at: Date.now(), message, options });
+        this.entries.push({ type: "custom_message", ...message });
+      },
       getAllTools: () => [], getActiveTools: () => [], getFlag: () => undefined,
     };
     this.mod.default(new Proxy(api, { get: (t, key) => t[key] ?? (() => undefined) }));
@@ -185,8 +190,18 @@ export class CommsLab {
     await this.provider.stop();
   }
 
+  private execute = (name: string, params: object) =>
+    this.tools.get(name).execute(`call${Math.random()}`, params, undefined, undefined, this.ctx);
+
+  /** Make a call whose outcome the parent never records, because it dies during it. */
+  async cutOff(name: string, params: object): Promise<void> {
+    void this.execute(name, params).catch(() => {});
+    await this.unload();
+  }
+
   async tool(name: string, params: object): Promise<{ text: string; details: any }> {
-    const result = await this.tools.get(name).execute(`call${Math.random()}`, params, undefined, undefined, this.ctx);
+    const result = await this.execute(name, params);
+    this.entries.push({ type: "message", message: { role: "toolResult", toolName: name, ...result } });
     return { text: textOf(result), details: result.details };
   }
 

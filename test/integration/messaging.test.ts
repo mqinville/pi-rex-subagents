@@ -94,8 +94,7 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
 
   it("the parent dies during a call and restarts: the repeated call finds the message, sent once", async () => {
     const { release } = await busy("orphan");
-    void lab.message("orphan", "ORPHAN-1").catch(() => {}); // the outcome never reaches anyone
-    await lab.unload();
+    await lab.cutOff("subagent_message", { name: "orphan", message: "ORPHAN-1" });
     await sleep(500);
     await lab.load("startup");
     const retry = await lab.message("orphan", "ORPHAN-1");
@@ -119,9 +118,7 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
 
   it("the parent dies during a call and the worker finishes meanwhile: repeating it resumes nothing", async () => {
     const { release } = await busy("gone");
-    void lab.message("gone", "GONE-1").catch(() => {});
-    await sleep(300);
-    await lab.unload();
+    await lab.cutOff("subagent_message", { name: "gone", message: "GONE-1" });
     release();
     await lab.until(() => copies("gone", "GONE-1"), "the message to be read");
     await sleep(1500);
@@ -133,6 +130,17 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     assert.equal(lab.running("gone"), undefined);
     assert.equal((await lab.message("gone", "GONE-1")).details.status, "started", "asked again on purpose");
     await lab.waitResult("gone", 2);
+
+    // The same for a call that resumes it: while the new run works, and after it has ended.
+    lab.provider.script("GONE-2", (_r, turn) => (turn === 0 ? { bash: waitFor("go-gone2") } : { text: "ok" }));
+    void lab.tools.get("subagent_message").execute("c", { name: "gone", message: "GONE-2" }, undefined, undefined, lab.ctx);
+    await lab.until(() => lab.activity("gone")?.toolActive, "the resumed run");
+    await lab.unload();
+    await lab.load("startup");
+    assert.match((await lab.message("gone", "GONE-2")).text, /resumed with this very message.*NOT sent again/);
+    writeFileSync(file("go-gone2"), "");
+    await lab.waitResult("gone", 3);
+    assert.equal(new Set(lab.provider.seen("GONE-2").flatMap((r) => r.messages.filter((m) => JSON.stringify(m).includes("GONE-2")).map((m) => JSON.stringify(m)))).size, 1);
   });
 
   it("the launch script looks dead (simulated) but pi lives: messages still reach it", async () => {

@@ -146,6 +146,8 @@ export interface PersistedSubagent {
   registryDir?: string;
   /** Its message inbox (inbox.ts). Absent for workers that can't acknowledge messages. */
   inbox?: string;
+  /** Id of the last question the parent was told about. */
+  askId?: string;
 }
 
 export interface PersistedFailed {

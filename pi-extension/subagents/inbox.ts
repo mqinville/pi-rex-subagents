@@ -96,6 +96,9 @@ export interface InboxRun {
   exitCodeFile: string;
   pidFile: string;
   launchScriptFile: string;
+  /** For a resumed run: the message it was started with, and the transcript lines before it. */
+  resumedWith?: string;
+  entriesBefore?: number;
 }
 
 export function createInbox(dir: string, run?: InboxRun): void {
@@ -201,9 +204,9 @@ export function servingProcessAlive(dir: string): boolean | null | undefined {
   }
   try {
     const out = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C" },
+      encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     });
-    const at = Date.parse(out);
+    const at = Date.parse(`${out.trim()} UTC`); // in local time, a clock or zone change would shift it
     return Number.isFinite(at) ? Math.abs(at - started) < 5000 : null;
   } catch {
     return null;
@@ -213,13 +216,14 @@ export function servingProcessAlive(dir: string): boolean | null | undefined {
 /** Let a stopped worker continue with the messages it already has. */
 const wakeWorker = (dir: string) => writeFileSync(join(dir, "wake"), "", { mode: 0o600 });
 
-/** True once per wakeWorker(). */
-export function takeWake(dir: string): boolean {
+/** When wakeWorker() was last called, once per call. */
+export function takeWake(dir: string): number | undefined {
   try {
+    const { mtimeMs } = lstatSync(join(dir, "wake"));
     unlinkSync(join(dir, "wake"));
-    return true;
+    return mtimeMs;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -357,6 +361,8 @@ export interface PostOptions {
   answer?: string;
   /** Whether a call that sent this id ever got its outcome. Default: yes. */
   reported?: (id: string) => boolean;
+  /** Whether that outcome is saved, so that the record here can go. Default: yes. */
+  recorded?: (id: string) => boolean;
   /** How long a worker that is up may take to accept. */
   acceptMs?: number;
   /** How long to wait for one that is not up yet. Its message stays queued. */
@@ -378,12 +384,13 @@ export async function postMessage(
   // (the call was aborted, or this parent restarted), is that same message.
   const reported = opts.reported ?? (() => true);
   for (const m of files.toReversed()) {
-    if (m.state === "withdrawn" || m.state === "refused") continue;
+    // Settled for good. Only a "rejected" one may still be read.
+    if (m.state === "withdrawn" || (m.state === "refused" && m.reason !== "rejected") || (m.state === "read" && reported(m.id))) continue;
     const earlier = contentOf(dir, m);
     if (earlier?.text !== text || earlier.answer !== opts.answer) continue;
     const now = messageState(dir, m.id, probe, transcriptMessages(probe.sessionFile) ?? undefined);
     if (now.state === "failed" || (now.state === "read" && reported(m.id))) continue;
-    if (now.state !== "read") wakeWorker(dir); // it may have been stopped with this message unread
+    if (now.state === "accepted") wakeWorker(dir); // it may have been stopped with this message unread
     return { ...now, repeated: true };
   }
 
@@ -395,8 +402,8 @@ export async function postMessage(
     return none("full");
   }
   for (const m of settled.slice(0, -MAX_SETTLED)) {
-    // The end of the run still has to report these.
-    if (m.reason === "ended" || m.reason === "rejected" || (m.state === "read" && !reported(m.id))) continue;
+    // The end of the run still has to report a refusal, and a lost outcome must stay recognizable.
+    if (m.state === "refused" || (m.state === "read" && !(opts.recorded ?? reported)(m.id))) continue;
     rmSync(join(dir, m.file), { force: true });
   }
 
@@ -409,6 +416,12 @@ export async function postMessage(
   writeFileSync(tmp, JSON.stringify(message), { mode: 0o600 });
   renameSync(tmp, join(dir, fileName({ seq: (files.at(-1)?.seq ?? 0) + 1, id }, "new")));
 
+  // The caller learns of a refusal now, so the end of the run must not report it again.
+  const told = (outcome: Delivery): Delivery => {
+    const refused = outcome.state === "failed" && listInbox(dir).find((m) => m.id === id && m.state === "refused");
+    if (refused) moveMessage(dir, refused, "withdrawn");
+    return outcome;
+  };
   const started = Date.now();
   let up = seen !== undefined;
   let deadline = started + (up ? opts.acceptMs ?? 5000 : opts.startMs ?? 1500);
@@ -418,13 +431,13 @@ export async function postMessage(
     const closed = inboxClosed(dir);
     const gone = wait >= 100 && probe.alive() === false;
     const now = messageState(dir, id, { ...probe, alive: () => true });
-    if (now.state !== "queued") return now;
-    if (closed || gone) return withdrawMessage(dir, id, closed ? "closing" : "exited", probe);
+    if (now.state !== "queued") return told(now);
+    if (closed || gone) return told(withdrawMessage(dir, id, closed ? "closing" : "exited", probe));
     if (!up && readHello(dir)) {
       up = true;
       deadline = Date.now() + (opts.acceptMs ?? 5000);
     }
-    if (Date.now() >= deadline) return up ? withdrawMessage(dir, id, "unresponsive", probe) : now;
+    if (Date.now() >= deadline) return up ? told(withdrawMessage(dir, id, "unresponsive", probe)) : now;
   }
 }
 
@@ -449,7 +462,7 @@ export function settleInbox(dir: string, probe: WorkerProbe): Unread[] {
     return [];
   }
   return files.flatMap((m): Unread[] => {
-    if (m.state !== "accepted" && m.reason !== "ended" && m.reason !== "rejected") return [];
+    if ((m.state !== "accepted" && m.state !== "refused") || m.reason === "malformed") return [];
     const { state } = messageState(dir, m.id, { ...probe, alive: () => !dead }, transcript);
     if (state === "read") {
       if (dead) moveMessage(dir, m, "read");
