@@ -162,11 +162,11 @@ subagent_interrupt({ name: "researcher" });
 subagent_interrupt({ name: "researcher", message: "Skip /tmp; search only the repo" });
 ```
 
-- **How.** It presses Escape once in the sub-agent's pane, as you would. pi aborts the turn and the running tool call (its process is killed). The session and pane stay. An auto-exit sub-agent does not exit and nothing is reported to the parent: it parks as `waiting`.
-- **Confirmed, never assumed.** It reports success only after the sub-agent's activity file shows the turn stopped. If that doesn't happen within 8 seconds it reports failure, sends nothing else, and doesn't press Escape again.
+- **How.** The worker checks the conversation and turn before aborting the running tool call. No key is sent to the pane. Switching conversations or starting a new turn prevents a delayed request from stopping it. The session and pane stay. An auto-exit sub-agent does not exit and nothing is reported to the parent: it parks as `waiting`.
+- **Confirmed, never assumed.** It reports success only after the sub-agent's activity file shows the turn stopped. If that doesn't happen within 8 seconds it reports failure and sends nothing else. Requests not taken within 5 seconds are withdrawn so they can't act later. Workers without stop-request support must be reloaded or stopped manually.
 - **`message`** is sent only after the stop is confirmed, the same way as `subagent_message`. Without it the sub-agent stays parked until a `subagent_message`. Other messages to it wait until the interrupt is done.
 - **Unread messages aren't lost.** Messages the sub-agent had accepted but not read wait with it, and go ahead of the next one, in the same turn.
-- **Nothing to interrupt.** An idle sub-agent gets no Escape; a given `message` is still sent as a normal one, and the result says so. A sub-agent waiting on `ask_question` is refused (answer it instead), and so is a finished one (`subagent_message` resumes it).
+- **Nothing to interrupt.** An idle sub-agent is not stopped; a given `message` is still sent as a normal one, and the result says so. A sub-agent waiting on `ask_question` is refused (answer it instead), and so is a finished one (`subagent_message` resumes it).
 - **Limits.** Only your own running sub-agents, by name. Sub-agents it spawned itself keep running. Claude Code sub-agents (`cli: claude`) are refused, since the stop can't be confirmed for them, and so are ones started by an older version, whose pane may show another conversation. It is never called automatically.
 
 ### Checking on a sub-agent
