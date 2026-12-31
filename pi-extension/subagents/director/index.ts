@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
+import { isAbsolute, relative, sep } from "node:path";
 import { Type } from "typebox";
 import { COMMAND, registerMode } from "./mode.ts";
 import { Board, type Ticket } from "./tasks.ts";
@@ -7,7 +8,8 @@ import { ContextChanged, Scheduler, prompt, toolFor, type Workers } from "./sche
 import { isDeepStrictEqual } from "node:util";
 import { Inbox, type Assignment, type Receipt } from "./delivery.ts";
 import { checkout, review, workspaceCommand } from "./workspaces.ts";
-import { parseReport } from "./reports.ts";
+import { readReport, type Observation } from "./reports.ts";
+import { instructions as strictInstructions } from "./strict.ts";
 import { Pages, heading } from "./pagination.ts";
 
 const optional = Type.Optional(Type.String());
@@ -15,9 +17,15 @@ const list = Type.Optional(Type.Array(Type.String()));
 const parameters = Type.Object({
   isolated: Type.Optional(Type.Boolean({ description: "assign/queue: new detached worktree from committed HEAD at dispatch. No local edits, untracked or ignored files copied. No shared fallback." })),
   checkpoint: Type.Optional(Type.Boolean({ description: "verify a shared prerequisite at clean HEAD for later isolated dependents" })),
+  revision: Type.Optional(Type.String({ description: "verify under the user's strict policy: the revision that review returned" })),
+  observations: Type.Optional(Type.Array(Type.Object({
+    check: Type.String({ description: "exact acceptance check" }),
+    result: Type.String({ description: "pass or fail" }),
+    observed: Type.String({ description: "what you saw yourself, not the worker's claim" }),
+  }), { description: "verify under the user's strict policy: one entry per acceptance check" })),
   offset: Type.Optional(Type.Integer({ minimum: 0, description: "review only: start of the next page" })),
   cursor: Type.Optional(Type.String({ description: "show only: continue a large result, copied from the last line of the previous page" })),
-  action: Type.String({ description: "show, review, brief, create, update, assign, queue, cancel, prioritize, correct, reopen or verify" }),
+  action: Type.String({ description: "show, review, reviewer, brief, create, update, assign, queue, cancel, prioritize, correct, reopen or verify" }),
   id: optional, title: optional, checks: list, depends: list,
   files: Type.Optional(Type.Array(Type.String(), { description: "create/update: project-relative paths the task may change. Omitted or empty: whole project, so no other shared task runs alongside it" })),
   owner: optional, agent: optional, runId: optional, text: optional,
@@ -150,7 +158,10 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
       return scheduler.control(input);
     },
     reconnect,
-    prompt: () => `${instructions}\n${summary()}`,
+    prompt: () => {
+      const policy = board?.policy.verification;
+      return [instructions, policy && strictInstructions(policy), summary()].filter(Boolean).join("\n");
+    },
   });
   // After the mode has followed the branch: on a branch with the mode off, the queue simply stays off.
   pi.on("session_tree", announce);
@@ -263,9 +274,18 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
     return { runId: randomUUID() };
   }
 
+  /** A shared revision only covers the board's checkout, so the run must have worked there. */
+  function requireSharedRun(attempt: { owner: string; runId: string }, workspace = "") {
+    const original = workers.lookup(dir, attempt.owner);
+    const path = original?.cwd && relative(workspace, original.cwd);
+    if (original?.runId !== attempt.runId || path === undefined || path === null || path.split(sep)[0] === ".." || isAbsolute(path)) {
+      throw new Error("Strict verification of shared work needs a run that worked in the parent checkout");
+    }
+  }
+
   pi.registerTool({
     name: "director_task", label: "Director task", defaultActive: false, exposure: "model-only",
-    description: "Manage the project. show [id] for status or evidence, in pages of at most 12,000 characters (continue with cursor); brief(text) sets shared context; create(title,checks,files?,depends?) returns a task ID (omitted or empty files means the whole project: shared tasks then run one at a time); update(id,...) revises requirements. assign(id,owner,agent) authorizes ready work (queues excess); queue(id,owner,agent) also permits blocked tasks. cancel(id) withdraws queued work; prioritize(id) moves it first. Only the user sets slots and USD thresholds via /heswiredin limit or budget. correct(id,text) rejects/retries on the same worker. reopen(id,text) invalidates verified work. assign/queue isolated:true requests a detached checkout. review(id,offset?) pages Git evidence before verify(id,runId,text); checkpoint:true on shared verification pins a clean Git prerequisite for isolated tasks. Dispatch is asynchronous; results arrive automatically.",
+    description: "Manage the project. show [id] for status or evidence, in pages of at most 12,000 characters (continue with cursor); brief(text) sets shared context; create(title,checks,files?,depends?) returns a task ID (omitted or empty files means the whole project: shared tasks then run one at a time); update(id,...) revises requirements. assign(id,owner,agent) authorizes ready work (queues excess); queue(id,owner,agent) also permits blocked tasks. cancel(id) withdraws queued work; prioritize(id) moves it first. Only the user sets slots and USD thresholds via /heswiredin limit or budget. correct(id,text) rejects/retries on the same worker. reopen(id,text) invalidates verified work. assign/queue isolated:true requests a detached checkout. review(id,offset?) pages Git evidence before verify(id,runId,text); checkpoint:true on shared verification pins a clean Git prerequisite for isolated tasks. If the user requires strict verification, review(id) also covers shared work and returns the revision that verify needs with observations; reviewer(id) returns the prompt for an independent reviewer. Dispatch is asynchronous; results arrive automatically.",
     parameters,
     async execute(callId, p, signal, _update, ctx) {
       if (!mode.active() || !board) throw new Error(problem || "Director mode is off");
@@ -286,7 +306,19 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
               summary: scheduler?.status() ?? "", usage: `${scheduler?.status(true)}`,
             }, p.cursor));
           }
-          case "review": return respond(review(tasks, parentId, id!, p.offset));
+          case "review": {
+            if (!tasks.policy.verification) return respond(review(tasks, parentId, id!, p.offset));
+            const attempt = tasks.attempt(id!);
+            if (attempt && !attempt.isolated) {
+              requireSharedRun(attempt, tasks.workspace);
+              tasks.snapshot(id!);
+              return respond(tasks.checklist(id!));
+            }
+            const evidence = review(tasks, parentId, id!, p.offset);
+            const current = tasks.attempt(id!);
+            return respond(!p.offset && current?.status === "awaiting review" && current.reviewed ? `${tasks.checklist(id!)}\n\n${evidence}` : evidence);
+          }
+          case "reviewer": return respond(tasks.reviewerBrief(id!));
           case "brief": tasks.setBrief(p.text ?? ""); break;
           case "create": return respond(tasks.create({ ...p, title: required(p.title, "title"), checks: p.checks ?? [] }));
           case "update": tasks.update(id!, p); break;
@@ -299,7 +331,9 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
                 throw new Error("Shared prerequisites must have run at the parent checkout root");
               }
             }
-            tasks.verify(id!, required(p.runId, "runId"), required(p.text, "evidence"), p.checkpoint);
+            if (tasks.policy.verification && attempt && !attempt.isolated) requireSharedRun(attempt, tasks.workspace);
+            tasks.verify(id!, required(p.runId, "runId"), required(p.text, "evidence"), p.checkpoint,
+              { revision: p.revision ?? "", observations: (p.observations ?? []) as Observation[] });
             if (attempt?.isolated) return respond(`${tasks.summary()}\nAwaiting user approval: /heswiredin integrate ${id} ${attempt.reviewed}`);
             break;
           }
@@ -345,18 +379,29 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
     },
   });
 
+  /** Reviewer run ID to what became of its review, for the message about that run. */
+  const reviewNotes = new Map<string, string>();
   function apply(result: Receipt) {
-    if (!result.taskId) return;
+    if (!result.taskId) {
+      let note: string | undefined;
+      // The result itself must reach the director even if the board can't be saved.
+      try { note = board?.recordReview(result.runId, result.name, result.status, result.summary); }
+      catch (error) { note = `Review not recorded: ${error}`; }
+      if (note) reviewNotes.set(result.runId, note);
+      return;
+    }
     if (!board) throw new Error(problem);
-    const report = parseReport(result.taskId, result.summary);
-    board.finish(result.runId, result.status, report?.summary ?? result.summary.slice(0, 4000), report);
+    const read = readReport(result.taskId, result.summary);
+    const [report, issue] = typeof read === "string" ? [undefined, read] : [read, undefined];
+    board.finish(result.runId, result.status, report?.summary ?? result.summary.slice(0, 4000), report, issue);
     mode.refresh();
   }
 
   function notify(r: Receipt, triggerTurn: boolean) {
     const preview = r.summary.length > 4000 ? `${r.summary.slice(0, 4000)}… (truncated; see ${r.sessionFile})` : r.summary;
     const label = r.taskId ? `${r.taskId} · ` : "";
-    const next = r.taskId ? ` Inspect evidence with director_task show${r.workspace ? " and review (Git diff)" : ""} before verifying or correcting.` : "";
+    const next = r.taskId ? ` Inspect evidence with director_task show${r.workspace ? " and review (Git diff)" : ""} before verifying or correcting.` : reviewNotes.has(r.runId) ? ` ${reviewNotes.get(r.runId)}` : "";
+    reviewNotes.delete(r.runId);
     pi.sendMessage({
       customType: "subagent_result", display: true,
       content: `${label}${r.name} · ${r.status} · run ${r.runId}.${next}\n${preview}`,

@@ -35,6 +35,7 @@ const SUBCOMMANDS = [
   { value: "review", label: "review", description: "Inspect Git evidence and cleanup safety: T1 [offset]" },
   { value: "integrate", label: "integrate", description: "Approve a verified worktree: T1 <full reviewed SHA>" },
   { value: "cleanup", label: "cleanup", description: "Remove a safe integrated worktree: T1" },
+  { value: "strict", label: "strict", description: "Require per-check evidence to verify a task: on, review (also an independent review) or off" },
   ...["limit", "budget", "pause", "resume", "cancel", "prioritize"].map(value => ({ value, label: value, description: "Manage the director queue" })),
 ];
 
@@ -119,6 +120,7 @@ const USAGE = {
   resume: "resume",
   limit: "limit <positive integer>",
   budget: "budget <positive USD|off>",
+  strict: "strict <on|review|off>",
   cancel: "cancel T1",
   prioritize: "prioritize T1",
   review: "review T1 [offset]",
@@ -145,6 +147,8 @@ function isValid(word: CommandWord, args: string[]): boolean {
     case "budget":
       // Number() turns very long input into Infinity or 0.
       return args.length === 1 && (a === "off" || (/^(?:\d+\.?\d*|\.\d+)$/.test(a) && Number.isFinite(Number(a)) && Number(a) > 0));
+    case "strict":
+      return args.length === 1 && /^(?:on|review|off)$/.test(a);
     case "cancel":
     case "prioritize":
     case "cleanup":
@@ -172,7 +176,8 @@ function isArgument(token: string): boolean {
  * Split the command's input into a command, a mistyped command (rejected, never sent to the model)
  * or a directive. A sentence that merely starts with a command word ("status page is broken") is a
  * directive, unless what follows is an amount (limit, budget) or a task ID (review, cancel,
- * prioritize). integrate and cleanup are approvals, so their words are always reserved.
+ * prioritize) or a setting (strict). integrate and cleanup are approvals, so their words are always
+ * reserved.
  */
 export function parseCommand(input: string): ParsedCommand {
   const text = input.trim().toLowerCase();
@@ -199,6 +204,8 @@ export function parseCommand(input: string): ParsedCommand {
     args.every(isArgument) ||
     // However much follows: "budget 5 dollars per day", "limit off for now", "review T1 2 extra".
     (amount && /^(?:[-+=]*\.?\d|[-+]?[$€£]|(?:off|usd|eur|cad|gbp)(?![\w-]))/.test(first)) ||
+    // "strict on for this project", "strict review please": the model could not switch it.
+    (word === "strict" && /^(?:on|off|review|enabled?|disabled?)(?![\w-])/.test(first)) ||
     (onTask && /^t\d+(?!\.\w)/.test(first)) ||
     // "budget abc", "cancel everything"
     ((amount || word === "cancel" || word === "prioritize") && args.length === 1);

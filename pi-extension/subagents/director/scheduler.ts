@@ -187,11 +187,12 @@ export class Scheduler {
 
   status(detail = false) {
     const u = this.usage();
-    const { limit, budget } = this.board.policy;
+    const { limit, budget, verification } = this.board.policy;
+    const strict = verification ? ` · strict verification${verification === "review" ? " + review" : ""}` : "";
     const pause = this.hooks.disabled() || this.pause(u) || this.disconnected();
     const stalled = this.stalls.lines(this.clock.now());
     const price = `$${u.cost.toFixed(6)}${u.unknown ? " + unknown" : ""}`;
-    const summary = `${this.workers.occupied()}/${limit} slots · ${this.board.queue.length} queued · ${price}${budget ? ` / $${budget}` : ""}${pause ? ` · paused: ${pause}` : ""}${stalled.length ? ` · ${stalled.length} stalled` : ""}`;
+    const summary = `${this.workers.occupied()}/${limit} slots · ${this.board.queue.length} queued · ${price}${budget ? ` / $${budget}` : ""}${strict}${pause ? ` · paused: ${pause}` : ""}${stalled.length ? ` · ${stalled.length} stalled` : ""}`;
     if (!detail) return summary;
     return [summary, `Worker usage: input ${u.input} · output ${u.output} · cache read ${u.cacheRead} · cache write ${u.cacheWrite} · known ${price}`, ...stalled.map(s => `Stalled: ${s}`), ...u.lines].join("\n");
   }
@@ -199,6 +200,7 @@ export class Scheduler {
   control(input: string) {
     const [action, value] = input.split(/\s+/);
     const policy = { ...this.board.policy };
+    let note = "";
     switch (action) {
       case "cancel": case "prioritize":
         this.board[action](value?.toUpperCase() ?? "");
@@ -217,10 +219,19 @@ export class Scheduler {
         else throw new Error("Use /heswiredin budget <positive USD|off>");
         this.board.setPolicy(policy);
         break;
+      case "strict": {
+        if (value === "off") delete policy.verification;
+        else if (value === "on" || value === "review") policy.verification = value === "on" ? "strict" : "review";
+        else throw new Error("Use /heswiredin strict on|review|off");
+        this.board.setPolicy(policy);
+        const earlier = policy.verification ? this.board.verifiedWithoutStrict() : [];
+        if (earlier.length) note = `\nApplies from now on. Verified earlier without it: ${earlier.join(", ")}. Have them reopened if they need strict evidence too.`;
+        break;
+      }
       default: throw new Error("Unknown scheduler command");
     }
     void this.wake();
-    return this.status();
+    return this.status() + note;
   }
 
   private next() {

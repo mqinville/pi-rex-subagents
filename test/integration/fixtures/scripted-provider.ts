@@ -27,6 +27,8 @@ export interface WorkerScript {
   fail?: string;
   /** Call ask_question with this instead of running `command`. The report then claims success. A corrected run doesn't ask. */
   ask?: string;
+  /** The final response, given the command's output, instead of the usual report. */
+  reply?: (output: string) => string;
 }
 
 /** The `usage` object of a chat completion. */
@@ -163,6 +165,8 @@ export class ScriptedProvider {
     if (!output) return { calls: [{ id: `call_w${messages.length}`, name: "bash", args: { command } }] };
 
     if (worker.fail && !corrected) return { failure: worker.fail };
+
+    if (worker.reply) return { text: worker.reply(textOf(output)) };
 
     const report = {
       taskId: worker.taskId,

@@ -13,7 +13,11 @@ import { isDeepStrictEqual } from "node:util";
 import { writeJsonAtomic } from "../state.ts";
 import type { Plan } from "./integration.ts";
 import { checkParent, git, requireClean, validateWorkspace, type Workspace } from "./worktree.ts";
-import type { Report } from "./reports.ts";
+import { readReview, type Report } from "./reports.ts";
+import {
+  checklist, fingerprint, isReview, isRevision, isStrictRecord, isVerification, reviewerBrief, reviewProblems, strictProblems,
+  type Case, type Evidence, type Review, type StrictRecord, type Subject, type Verification,
+} from "./strict.ts";
 import { ACTION_AFTER, WORK_AFTER, type Cause, type Wait } from "./stalls.ts";
 
 export type { Report } from "./reports.ts";
@@ -30,6 +34,12 @@ interface Attempt {
   reviewed?: string;
   /** Explicit clean shared prerequisite checkpoint. */
   checkpoint?: string;
+  /** Fingerprint of the shared checkout at the last strict review. Isolated work has `reviewed`. */
+  snapshot?: string;
+  /** Independent reviews of this run, oldest first, each for one revision. Only under a strict policy. */
+  reviews?: Review[];
+  /** What a strict verification rested on. Absent when it was verified without one. */
+  strict?: StrictRecord;
   /** Durable intent before the integration worker starts. Never replayed. */
   approval?: Plan;
   integrated?: string;
@@ -89,6 +99,8 @@ interface Policy {
   /** USD. No budget when absent. */
   budget?: number;
   paused: boolean;
+  /** What `verify` demands. Absent: the director's judgment and a line of evidence. Only the user sets it. */
+  verification?: Verification;
 }
 
 interface BoardState {
@@ -147,6 +159,9 @@ function isAttempt(v: unknown, index: number, all: unknown[]): boolean {
   if (v.integrated !== undefined && (!isObject(v.approval) || v.integrated !== v.approval.target)) return false;
   if (v.cleaned !== undefined && (!v.integrated || v.cleaned !== true)) return false;
   if (!isOptionalString(v.conflict)) return false;
+  if (v.snapshot !== undefined && (v.isolated || !isRevision(v.snapshot))) return false;
+  if (v.reviews !== undefined && !(Array.isArray(v.reviews) && v.reviews.every(isReview))) return false;
+  if (v.strict !== undefined && !isStrictRecord(v.strict)) return false;
   return [v.outcome, v.summary, v.reportIssue, v.evidence, v.invalidated].every(isOptionalString);
 }
 
@@ -160,7 +175,10 @@ function isTask(v: unknown, index: number): boolean {
     isStrings(v.files) &&
     isStrings(v.depends) &&
     Array.isArray(v.attempts) &&
-    v.attempts.every(isAttempt) && v.attempts.every((a: Attempt) => !a.workspace || a.workspace.task === v.id)
+    v.attempts.every(isAttempt) && v.attempts.every((a: Attempt) => !a.workspace || a.workspace.task === v.id) &&
+    // What counts as strictly verified must still be backed by its own evidence.
+    v.attempts.every((a: Attempt) => a.status !== "verified" || !a.strict ||
+      strictProblems(a.strict.policy, subject(a), v.checks as string[], a.strict).length === 0)
   );
 }
 
@@ -183,7 +201,8 @@ function isTicket(v: unknown): v is Ticket {
 function isPolicy(v: unknown): v is Policy {
   return (
     isObject(v) &&
-    hasOnly(v, ["limit", "budget", "paused"]) &&
+    hasOnly(v, ["limit", "budget", "paused", "verification"]) &&
+    (v.verification === undefined || isVerification(v.verification)) &&
     Number.isSafeInteger(v.limit) &&
     (v.limit as number) > 0 &&
     (v.budget === undefined || (Number.isFinite(v.budget) && (v.budget as number) > 0)) &&
@@ -288,7 +307,21 @@ function available(task: Task) {
   const a = latest(task);
   return a?.status === "verified" && (!a.isolated || !!a.integrated);
 }
+/** The parts of an attempt a strict verification looks at. */
+const subject = (a: Attempt): Subject =>
+  ({ report: a.report, reportIssue: a.reportIssue, reviews: a.reviews, revision: a.isolated ? a.reviewed : a.snapshot });
 const bullets = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
+
+/**
+ * The checkout strict evidence about a shared task is about. Throws while
+ * another shared task runs: it could change files between two looks.
+ */
+function quietCheckout(state: BoardState, task: Task): string {
+  const other = state.tasks.find((t) => t !== task && latest(t)?.status === "running" && !latest(t)!.isolated);
+  if (other) throw new Error(`Strict verification of shared work waits until ${other.id} (${latest(other)!.owner}) stops running in the same checkout`);
+  if (!state.workspace) throw new Error("The board has no checkout to verify");
+  return state.workspace;
+}
 
 function find(state: BoardState, id: string): Task {
   const task = state.tasks.find((t) => t.id === id);
@@ -586,7 +619,7 @@ export class Board {
 
   setPolicy(policy: Policy): void {
     if (!isPolicy(policy)) {
-      throw new Error("Policy needs a positive whole limit, paused true or false, and a positive USD budget if any");
+      throw new Error("Policy needs a positive whole limit, paused true or false, a positive USD budget if any, and a known verification policy if any");
     }
     this.change((state) => {
       state.policy = { ...policy };
@@ -744,8 +777,11 @@ export class Board {
     });
   }
 
-  /** Record how a run ended. False for unknown, stale and already finished runs, which change nothing. */
-  finish(runId: string, status: string, summary: string, report?: Report): boolean {
+  /**
+   * Record how a run ended. False for unknown, stale and already finished runs,
+   * which change nothing. `issue` says why there is no report.
+   */
+  finish(runId: string, status: string, summary: string, report?: Report, issue = "missing or malformed"): boolean {
     if (!this.running().includes(runId)) return false;
     return this.change((state) => {
       const task = state.tasks.find((t) => latest(t)?.runId === runId)!;
@@ -753,7 +789,7 @@ export class Board {
       attempt.status = status === "completed" ? "awaiting review" : "failed";
       attempt.outcome = status;
       attempt.summary = summary;
-      if (report == null) attempt.reportIssue = "missing or malformed"; // parseReport doesn't tell which
+      if (report == null) attempt.reportIssue = issue;
       else if (!isReport(report)) attempt.reportIssue = "malformed";
       else if (report.taskId !== task.id) attempt.reportIssue = `for another task (${report.taskId})`;
       else attempt.report = report;
@@ -761,8 +797,11 @@ export class Board {
     });
   }
 
-  /** Accept the reviewed run. `runId` must be the newest attempt, so a stale review can't pass a newer one. */
-  verify(id: string, runId: string, evidence: string, checkpoint = false): void {
+  /**
+   * Accept the reviewed run. `runId` must be the newest attempt, so a stale review can't pass a newer one.
+   * Under a strict policy `strict` has to meet it too; otherwise it's ignored. Never integrates anything.
+   */
+  verify(id: string, runId: string, evidence: string, checkpoint = false, strict?: Evidence): void {
     this.change((state) => {
       const task = find(state, id);
       assertNotQueued(state, id);
@@ -780,9 +819,97 @@ export class Board {
         requireClean(state.workspace!, false);
         attempt.checkpoint = git(state.workspace!, "rev-parse", "--verify", "HEAD");
       }
+      const policy = state.policy?.verification;
+      if (policy) {
+        const given: Evidence = { revision: strict?.revision?.trim() ?? "", observations: strict?.observations ?? [] };
+        const problems = strictProblems(policy, subject(attempt), task.checks, given);
+        if (!attempt.isolated && attempt.snapshot && fingerprint(quietCheckout(state, task)) !== attempt.snapshot) {
+          problems.push("the shared checkout changed since it was reviewed: use review and check again");
+        }
+        const record = { policy, ...given };
+        if (!problems.length && !isStrictRecord(record)) problems.push('each observation needs a check, a result "pass" or "fail", and what was observed');
+        if (problems.length) {
+          throw new Error(`${id} run ${runId} does not meet the user's strict verification policy:\n${bullets(problems)}\nNothing was changed. Complete the evidence, or use correct if the work or its report falls short.`);
+        }
+        attempt.strict = structuredClone(record);
+      }
       attempt.evidence = text(evidence, "Evidence");
       attempt.status = "verified";
     });
+  }
+
+  /** Verified tasks whose current run was accepted without a strict policy. Switching it on leaves them alone. */
+  verifiedWithoutStrict(): string[] {
+    return this.state.tasks.filter((t) => latest(t)?.status === "verified" && !latest(t)!.strict).map((t) => t.id);
+  }
+
+  /** Strict review of shared work: record the checkout's exact content as the revision that evidence has to be about. */
+  snapshot(id: string): void {
+    const revision = fingerprint(quietCheckout(this.state, find(this.state, id)));
+    this.change((state) => {
+      const attempt = latest(find(state, id));
+      if (attempt?.status !== "awaiting review") throw new Error(`${id} is ${statusOf(state, find(state, id))}, not awaiting review`);
+      if (attempt.isolated) throw new Error(`${id} has its own checkout; its commit is the revision`);
+      attempt.snapshot = revision;
+    });
+  }
+
+  /** The finished run and revision that strict evidence is about. */
+  private strictCase(id: string): { policy: Verification; attempt: Attempt; found: Case } {
+    const task = find(this.state, id);
+    const attempt = latest(task);
+    const policy = this.state.policy?.verification;
+    if (!policy) throw new Error("Strict verification is off; only the user can switch it on");
+    if (attempt?.status !== "awaiting review") throw new Error(`${id} is ${statusOf(this.state, task)}, not awaiting review`);
+    const { revision } = subject(attempt);
+    if (!revision) throw new Error(`${id} has no reviewed revision: use review on ${attempt.isolated ? "its clean, committed workspace" : "it"} first`);
+    const path = attempt.workspace?.path ?? this.state.workspace ?? "the project";
+    return { policy, attempt, found: { id, title: task.title, checks: task.checks, runId: attempt.runId, revision, path } };
+  }
+
+  /** What `verify` still needs under the strict policy. */
+  checklist(id: string): string {
+    const { policy, attempt, found } = this.strictCase(id);
+    return checklist(policy, found, subject(attempt));
+  }
+
+  /** The prompt for an independent reviewer of the reviewed revision. */
+  reviewerBrief(id: string): string {
+    return reviewerBrief(this.strictCase(id).found);
+  }
+
+  /**
+   * Take the verdict from the result of a run that isn't an assignment. Only
+   * counts for the exact run and revision under review, and from somebody who
+   * never worked on the task. Returns what to tell the director, or undefined
+   * if the result isn't a review. Safe to repeat for the same run.
+   */
+  recordReview(run: string, by: string, status: string, result: string): string | undefined {
+    if (!this.state.policy?.verification) return;
+    const review = readReview(result);
+    if (!review) return;
+    const refuse = (reason: string) => `Review not recorded: ${reason}.`;
+    if (typeof review === "string") return refuse(review);
+    const task = this.state.tasks.find((t) => t.id === review.taskId);
+    const attempt = task && latest(task);
+    if (!attempt) return refuse("it names no task that was worked on");
+    const verdict = (r: Review) => {
+      const problems = reviewProblems(r, task.checks);
+      return `Review of ${task.id} recorded for run ${review.runId}: ${problems.length ? `does not pass: ${problems.join("; ")}` : "passes"}.`;
+    };
+    const known = attempt.reviews?.find((r) => r.run === run);
+    if (known) return verdict(known);
+    if (status !== "completed") return refuse(`the reviewer's run ended as ${status}`);
+    if (attempt.runId !== review.runId) return refuse(`it is about run ${review.runId}, but the latest run of ${task.id} is ${attempt.runId}`);
+    if (attempt.status !== "awaiting review") return refuse(`${task.id} is ${attempt.status}, not awaiting review. If it found a problem, act on it`);
+    if (review.revision !== subject(attempt).revision) return refuse(`it is about another revision of ${task.id} than the one reviewed last`);
+    if (task.attempts.some((a) => a.owner === by)) return refuse(`${by} worked on ${task.id}, so the review is not independent`);
+    const entry: Review = { run, by, revision: review.revision, checks: review.checks, blockers: review.blockers };
+    this.change((state) => {
+      const target = latest(find(state, task.id))!;
+      target.reviews = [...(target.reviews ?? []), entry];
+    });
+    return verdict(entry);
   }
 
   attempt(id: string) { return structuredClone(latest(find(this.state, id))); }
@@ -880,6 +1007,7 @@ export class Board {
       const notes = [
         attempt && `${attempt.owner}, run ${attempt.runId}`,
         attempt && workspaceNote(attempt),
+        attempt?.status === "verified" && (attempt.strict ? "strict evidence" : this.state.policy?.verification && "verified without strict evidence"),
         attempt?.reportIssue && `report ${attempt.reportIssue}`,
         this.queueNote(task.id, waits),
         open.length > 0 && !ticketFor(this.state, task.id) && `waiting for ${open.join(", ")}`,
@@ -964,7 +1092,15 @@ export class Board {
           lines.push(`Reported ${key}:${a.report[key].length ? `\n${bullets(a.report[key])}` : " none"}`);
         }
       }
+      if (a.snapshot) lines.push(`Reviewed shared checkout: ${a.snapshot}`);
+      for (const r of a.reviews ?? []) {
+        lines.push(`Independent review by ${r.by}, run ${r.run}, of ${r.revision}:\n${bullets([
+          ...r.checks.map((o) => `[${o.result}] ${o.check}: ${o.observed}`), ...r.blockers.map((b) => `[blocker] ${b}`)])}`);
+      }
       if (a.evidence) lines.push(`Evidence: ${a.evidence}`);
+      if (a.strict) {
+        lines.push(`Observed by the director at ${a.strict.revision}:\n${bullets(a.strict.observations.map((o) => `[${o.result}] ${o.check}: ${o.observed}`))}`);
+      }
       if (a.invalidated) lines.push(`No longer counts: ${a.invalidated}`);
       return lines.join("\n");
     });

@@ -242,6 +242,7 @@ describe("director mode: command grammar", () => {
     "budget", "budget 0", "budget -5", "budget $5", "budget 5 USD", "Budget 5 usd", "budget 5 US dollars", "budget USD 5",
     "budget 5usd", "budget 1,5", "budget 1e400", "budget NaN", "budget Infinity", "budget off now", "budget:5",
     `budget ${"9".repeat(400)}`, `budget 0.${"0".repeat(400)}1`,
+    "strict", "strict 1", "strict yes", "strict on now", "strict=on", "strict on for every task", "strict review please", "strict off until Monday", "strict enable",
     "cancel", "cancel 1", "cancel T1 T2", "cancel T1 and T2", "cancel all", "prioritize", "prioritize T1 now", "prioritize first",
     "review", "review 1", "review T1 abc", "review T1 -1", "review T1 2 3", "review T1 99999999999999999999",
     "integrate", "integrate T1", `integrate 1 ${sha}`, "integrate T1 abc1234", `integrate T1 ${sha} now`,
@@ -260,6 +261,7 @@ describe("director mode: command grammar", () => {
     "limit the API to 5 requests per second", "budget page shows 5 USD twice",
     "cancel button is broken", "prioritize the failing tests", "review auth.ts", "review the changes from T1",
     "budgeting screen is wrong", "budget off-by-one error in the totals", "review t1.ts for leaks",
+    "strict typing", "strict mode is missing in tsconfig", "strict on-call rotation page",
     "limit retries to 3", "cancel the T1 button handler", "statuses\nshould refresh", "fix limit 2",
   ];
 
@@ -268,7 +270,7 @@ describe("director mode: command grammar", () => {
     for (const input of directives) assert.equal(parseCommand(input).kind, "directive", input);
     for (const input of ["", "on", " OFF ", "Status", "tasks"]) assert.equal(parseCommand(input).kind, "mode", input);
     assert.deepEqual(parseCommand("Reconnect"), { kind: "reconnect" });
-    for (const input of ["limit 2", "budget 5", "budget .5", "budget OFF", "pause", "resume", "cancel t1", "prioritize T12"]) {
+    for (const input of ["limit 2", "budget 5", "budget .5", "budget OFF", "pause", "resume", "strict on", "Strict review", "strict off", "cancel t1", "prioritize T12"]) {
       assert.deepEqual(parseCommand(input), { kind: "control", input: input.toLowerCase() }, input);
     }
     for (const input of ["review T1", "review T1 20", `integrate T1 ${sha}`, `integrate T1 ${"b".repeat(64)}`, "cleanup T1"]) {
