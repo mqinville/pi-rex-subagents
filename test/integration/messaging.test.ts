@@ -351,6 +351,42 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     assert.equal(lab.provider.seen("ICED-NEW").length, 0);
   });
 
+  it("a hung tool in a turn its own subagent's result started can be stopped, and the worker's question stays open", async () => {
+    writeFileSync(join(lab.env.dir, ".pi", "agents", "asking-lead.md"), [
+      "---", "name: asking-lead", "description: lab worker", "model: scripted/worker",
+      "tools: read, bash", "subagent_agents: lab-auto", "auto-exit: true", "---", "", "Lab worker.",
+    ].join("\n"));
+    lab.provider.script("KID-OF-TORN-LEAD.", (_r, turn): LabReply => (turn === 0 ? { bash: waitFor("go-lead-kid") } : { text: "KID-DONE" }));
+    lab.provider.script("ASKING-LEAD.", (r, turn): LabReply =>
+      turn === 0 ? { call: { name: "subagent", args: { agent: "lab-auto", name: "lead-kid", task: "KID-OF-TORN-LEAD." } } }
+        : turn === 1 ? { call: { name: "ask_question", args: { question: "Which database?" } } }
+          : r.text.includes("SQLite") ? { text: "Using SQLite." }
+            : r.text.includes("KID-DONE") ? { bash: waitFor("never") } : { text: "Waiting." });
+    await lab.tool("subagent", { name: "asklead", agent: "asking-lead", task: "ASKING-LEAD." });
+    const marker = `${lab.running("asklead").sessionFile}.asking`;
+    await lab.until(() => existsSync(marker), "the question");
+    await lab.waitPhase("asklead", "waiting");
+    await sleep(500);
+    const asked = readFileSync(marker, "utf8");
+    const parked = await lab.tool("subagent_interrupt", { name: "asklead", message: "NOT-AN-ANSWER" });
+    assert.equal(parked.details.status, "asking", parked.text);
+
+    writeFileSync(file("go-lead-kid"), "");
+    await lab.until(() => lab.activity("asklead")?.toolActive, "the tool in the turn the child's result started");
+    const r = await lab.tool("subagent_interrupt", { name: "asklead", message: "NOT-AN-ANSWER" });
+    assert.equal(r.details.status, "interrupted", r.text);
+    assert.equal(r.details.messageDelivered, false);
+    await sleep(1500);
+    assert.equal(lab.activity("asklead").phase, "waiting");
+    assert.equal(readFileSync(marker, "utf8"), asked, "the same question is still open");
+    assert.equal(lab.results("asklead").length, 0);
+    assert.equal(lab.provider.seen("NOT-AN-ANSWER").length, 0);
+
+    accepted(await lab.message("asklead", "SQLite"));
+    assert.match((await lab.waitResult("asklead")).message.content, /Using SQLite/);
+    assert.ok(!existsSync(marker));
+  });
+
   it("a message during compaction waits for it", async () => {
     lab.provider.script("COMPACT-ME", async (r) => {
       if (JSON.stringify(r.messages).includes("summar")) await sleep(2500);

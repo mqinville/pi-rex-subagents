@@ -133,10 +133,10 @@ export interface InterruptTarget {
 
 export interface InterruptDeps {
   readActivity(): ActivityReadResult;
-  /** True while the subagent is parked on an unanswered `ask_question`. */
+  /** True while an `ask_question` is unanswered. It is not necessarily parked: its own subagent's result starts a turn. */
   isAsking(): boolean;
-  /** Have the worker stop the turn that was in progress at `seenAt`. See requestStop(). */
-  requestStop(seenAt: number): Promise<StopAnswer>;
+  /** Have the worker stop the turn that was in progress when the interrupt was called. See the function requestStop(). */
+  requestStop(): Promise<StopAnswer>;
   /** Deliver `message` through the normal steer path. */
   deliver(message: string): Promise<{ ok: true; delivery?: { state: string } } | { error: string; delivery?: { state: string } }>;
   sleep(ms: number): Promise<void>;
@@ -149,7 +149,7 @@ export type InterruptStatus =
   | "interrupted" // turn stopped (confirmed); message delivered if one was given
   | "idle" // nothing was running; a given message was delivered as a normal steer
   | "finished" // the subagent finished (or is exiting) on its own
-  | "asking" // parked on ask_question; nothing sent
+  | "asking" // parked on ask_question; nothing stopped or sent
   | "not-confirmed" // the worker aborted its turn, but no stop seen within the time limit
   | "other-conversation" // the pane shows another conversation; nothing stopped
   | "not-taken" // the worker did not take the request, or its turn was over; nothing stopped
@@ -215,7 +215,9 @@ export async function interruptSubagent(
     );
   }
 
-  if (deps.isAsking()) {
+  const first = deps.readActivity();
+  const working = first.ok && first.activity.phase === "active";
+  if (!working && deps.isAsking()) {
     return out(
       "asking",
       `"${name}" is not working: it is parked on an ask_question, waiting for an answer. Nothing was sent. ` +
@@ -223,8 +225,6 @@ export async function interruptSubagent(
     );
   }
 
-  const seenAt = deps.now(); // before looking: a turn that starts after this is not meant
-  const first = deps.readActivity();
   if (!first.ok) {
     return out(
       "unknown-state",
@@ -268,7 +268,7 @@ export async function interruptSubagent(
   const wasDoing = describeActivity(first.activity);
   let answer: StopAnswer;
   try {
-    answer = await deps.requestStop(seenAt);
+    answer = await deps.requestStop();
   } catch (error: any) {
     return out(
       "error",
@@ -344,16 +344,17 @@ export async function interruptSubagent(
     );
   }
 
+  const stoppedNote = `Interrupted "${name}" (it was ${wasDoing}); confirmed stopped. Its session and pane are kept.${childrenNote(target)}`;
   if (deps.isAsking()) {
+    // Asked before this turn or in it. Any message would be taken as the answer.
     return out(
-      "asking",
-      `"${name}" stopped, but it had just asked a question with ask_question, so your message was not sent (it would have been taken as the answer). ` +
-        `Answer it with subagent_message, or pass it to the user with ask_user_question and \`subagent: "${name}"\`.`,
+      "interrupted",
+      `${stoppedNote} Its ask_question was not answered by this: the question is still open.` +
+        (message ? " Your message was not sent, because it would have been taken as the answer." : "") +
+        ` Answer it with subagent_message, or pass it to the user with ask_user_question and \`subagent: "${name}"\`.`,
       true,
     );
   }
-
-  const stoppedNote = `Interrupted "${name}" (it was ${wasDoing}); confirmed stopped. Its session and pane are kept.${childrenNote(target)}`;
   if (!message) {
     return out(
       "interrupted",

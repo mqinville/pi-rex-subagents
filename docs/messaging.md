@@ -52,7 +52,9 @@ If a run ends with messages it never read, you get a note naming them, followed 
 
 - A request taken back can't stop anything later: removing it and answering it exclude each other. If the parent dies first, the request expires after the same 5 s.
 - A "turn" here is everything until pi settles, including automatic retries.
-- New instructions given with the interrupt are sent only after a confirmed stop, or if nothing was running. They go through the inbox, with its own checks.
+- The interrupt counts from the moment it was called, also if it then waits for earlier messages to the same subagent.
+- A subagent parked on `ask_question` is not interrupted (`asking`); answer it. If it works although its question is open, because its own subagent's result started a turn, that turn can be stopped. The question stays open, and a message given with the interrupt is not sent, because it would be taken as the answer.
+- New instructions given with the interrupt are sent only after a confirmed stop, or if nothing was running, and never while a question is open. They go through the inbox, with its own checks.
 - An interrupt called while the other conversation is idle reports `idle`; it does not look at which conversation that is. A message given with it is refused.
 
 ## What is guaranteed, and what is not

@@ -1874,6 +1874,7 @@ async function handleSubagentInterrupt(
     content: [{ type: "text" as const, text }],
     details: { error: text, ...extra },
   });
+  const calledAt = Date.now(); // before waiting for anything: a turn that begins later is not meant
   const name = params.name?.trim() ?? "";
   if (!name) return fail("Provide the exact display name of one of your running subagents.");
 
@@ -1913,9 +1914,9 @@ async function handleSubagentInterrupt(
         ? readSubagentActivityFile(running.activityFile, running.id)
         : { ok: false, reason: "missing" },
     isAsking: () => subagentIsAsking(running),
-    requestStop: (seenAt) => {
+    requestStop: () => {
       const parent = running.registryDir ? basename(running.registryDir) : "";
-      return requestStop(running.inbox!, { run: running.id, parent, session: running.sessionFile }, seenAt, { signal: opts.signal });
+      return requestStop(running.inbox!, { run: running.id, parent, session: running.sessionFile }, calledAt, { signal: opts.signal });
     },
     deliver: async (message) => {
       const sent = await steerNow(running, message.trim(), { signal: opts.signal });

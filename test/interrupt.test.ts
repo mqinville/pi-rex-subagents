@@ -124,13 +124,28 @@ describe("interruptSubagent (core)", () => {
     assert.match(out.text, /still sent, the same as with subagent_message: accepted/);
   });
 
-  it("waiting on a question: nothing sent, points to subagent_message / ask_user_question", async () => {
-    const { deps, log } = fakeDeps([activity("active")], { isAsking: () => true });
-    const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
-    assert.equal(out.status, "asking");
-    assert.deepEqual(log, []);
-    assert.match(out.text, /ask_question/);
-    assert.match(out.text, /ask_user_question/);
+  it("parked on a question: nothing sent, points to subagent_message / ask_user_question", async () => {
+    for (const read of [activity("waiting"), { ok: false, reason: "missing" } as const]) {
+      const { deps, log } = fakeDeps([read], { isAsking: () => true });
+      const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
+      assert.equal(out.status, "asking");
+      assert.equal(log.length, 1, "only looked");
+      assert.match(out.text, /ask_question/);
+      assert.match(out.text, /ask_user_question/);
+    }
+  });
+
+  it("working while its question is open (its own subagent's result): stopped, but a message is not sent as the answer", async () => {
+    for (const message of [undefined, "new plan"]) {
+      const { deps, log } = fakeDeps([activity("active"), activity("waiting")], { isAsking: () => true });
+      const out = await interruptSubagent({ name: "w", inbox: true }, message, deps);
+      assert.equal(out.status, "interrupted");
+      assert.equal(out.stopTaken, true);
+      assert.equal(out.messageDelivered, false);
+      assert.deepEqual(log, ["read:active", "stop", "read:waiting"]);
+      assert.match(out.text, /confirmed stopped.*question is still open/);
+      assert.equal(/Your message was not sent/.test(out.text), message !== undefined);
+    }
   });
 
   it("finished during the wait (auto-exit completed on its own): no message, result still arrives", async () => {
@@ -185,7 +200,8 @@ describe("interruptSubagent (core)", () => {
       },
     });
     const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
-    assert.equal(out.status, "asking");
+    assert.equal(out.status, "interrupted");
+    assert.match(out.text, /question is still open.*message was not sent/);
     assert.equal(log.some((e) => e.startsWith("deliver")), false);
   });
 
@@ -367,6 +383,33 @@ describe("stop requests (parent and worker)", () => {
     assert.equal(pi.aborts, 0);
   });
 
+  it("an interrupt that waited behind earlier messages does not stop a turn that began meanwhile", async (t) => {
+    t.after(() => testApi.runningSubagents.clear());
+    const worker = serve();
+    await begin(worker);
+    const running = {
+      id: "r1", name: "w", task: "", blockId: "block:1", startTime: 0, sessionFile: to.session, inbox: dir, registryDir: join(dir, "p1"),
+      interactive: false, statusState: createStatusState({ source: "pi", startTimeMs: 0 }),
+    };
+    testApi.runningSubagents.set("r1", running);
+    let release = () => {};
+    const earlier = testApi.inOrder(running, () => new Promise<void>((r) => { release = r; }));
+    let delivered = 0;
+    const interrupt = testApi.handleSubagentInterrupt({ name: "w", message: "x" }, { deps: {
+      readActivity: () => activity("active"), isAsking: () => false, deliver: async () => { delivered++; return { ok: true }; }, timeoutMs: 300,
+    } });
+    await pause(5);
+    settle(worker);
+    await begin(worker);
+    release();
+    await earlier;
+    const r = await interrupt;
+    assert.equal(pi.aborts, 0);
+    assert.equal(r.details.status, "not-taken");
+    assert.match(r.details.error, /next one has begun\. Nothing was stopped/);
+    assert.equal(delivered, 0);
+  });
+
   it("the tool uses it: a switched pane is refused and no key is sent", async (t) => {
     const calls: string[][] = [];
     t.after((await import("../pi-extension/subagents/rex.ts")).__setRexRunner(async (args) => {
@@ -466,12 +509,12 @@ describe("handleSubagentInterrupt (name resolution, own session only)", () => {
     const r1 = makeRunning();
     running.set("a1", r1);
     writeFileSync(askingMarkerPath(r1.sessionFile), "1");
-    const { deps, log } = fakeDeps([activity("active")]);
+    const { deps, log } = fakeDeps([activity("waiting")]);
     delete (deps as any).isAsking; // use the real marker check
     const r = await testApi.handleSubagentInterrupt({ name: "worker", message: "x" }, { deps });
     assert.equal(r.details.status, "asking");
     assert.equal(r.details.stopTaken, false);
-    assert.deepEqual(log, []);
+    assert.deepEqual(log, ["read:waiting"]);
   });
 
   it("success keeps the subagent running and registered (no completion or failure reported)", async () => {
