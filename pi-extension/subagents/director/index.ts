@@ -219,6 +219,11 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
   // Always go through Pi at actual dispatch, even after a long wait: current
   // tool_call guards can still veto the work. Never invoke a tool body directly.
   async function launch(ticket: Ticket, message: string, assignment: Assignment, commit: () => void) {
+    const turn = context?.signal;
+    if (turn?.aborted) { // the aborted turn is still unwinding; its abort event has passed
+      interrupted();
+      throw new ContextChanged();
+    }
     const { callId, execute } = executor!;
     const name = ticket.owner;
     const args = ticket.resume ? { name, message } : { name, agent: ticket.agent, task: message };
@@ -226,11 +231,10 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
     const current: NonNullable<typeof pending> = { callId, ticket, message, args: structuredClone(args), assignment, commit, cancel };
     pending = current;
     const withdrawn = new Promise<never>((_, reject) => cancel.signal.addEventListener("abort", () => reject(new ContextChanged()), { once: true }));
-    // Esc also dismisses a permission prompt that no director_task call waits for,
-    // such as one opened by a finished worker. That is not a refusal of the work.
-    const turn = context?.signal;
-    const interrupt = () => { if (!current.committed) interrupted(); };
-    turn?.addEventListener("abort", interrupt, { once: true });
+    // Esc also applies to a launch that no director_task call waits for, such as one
+    // started by a finished worker. Before the commit it withdraws the launch, which
+    // is not a refusal of the work; after it, only later launches are held.
+    turn?.addEventListener("abort", interrupted, { once: true });
     try {
       const signal = AbortSignal.any([lifetime.signal, cancel.signal]);
       const result = await Promise.race([execute(toolFor(ticket), args, { signal }), withdrawn]);
@@ -239,7 +243,7 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
         throw new Error(details?.error || result.result.content.map(c => c.type === "text" ? c.text : "").join(" ") || "Worker launch was not confirmed");
       }
     } finally {
-      turn?.removeEventListener("abort", interrupt);
+      turn?.removeEventListener("abort", interrupted);
       if (pending === current) pending = undefined;
     }
   }

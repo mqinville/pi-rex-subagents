@@ -25,6 +25,8 @@ interface World {
   confirms: string[];
   status: () => string;
   requests: () => number;
+  /** What a finished worker does once its result is recorded. */
+  wake: () => void;
   /** Answers the reconnect confirmation. */
   answer: () => boolean | Promise<boolean>;
 }
@@ -40,6 +42,8 @@ let asked: string[];
 let permission: Permission;
 let dialogs: Array<(allow: boolean) => void>;
 let profile: string;
+/** Keeps a launch that has taken its ticket from finishing, as while its pane opens. */
+let opening: Promise<void> | undefined;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "reconnect-"));
@@ -50,6 +54,7 @@ beforeEach(() => {
   permission = "allow";
   dialogs = [];
   profile = "same";
+  opening = undefined;
 });
 afterEach(() => {
   for (const s of open) s.dispose();
@@ -68,6 +73,7 @@ async function start(sessionManager: SessionManager, reason: "startup" | "resume
       available: () => true, lookup: () => undefined, busy: (name) => live.has(name),
       live: () => [...live.keys()].map((name) => ({ name, sessionFile: join(dir, name) })), occupied: () => live.size, profile: () => profile,
     });
+    w.wake = director.wake;
     pi.on("session_start", (event, ctx) => {
       director.recover(ctx, [...live.values()], event.reason === "reload");
     });
@@ -91,6 +97,7 @@ async function start(sessionManager: SessionManager, reason: "startup" | "resume
         assert.ok(assignment);
         live.set(params.name, assignment.runId);
         launches.push(params.name);
+        await opening;
         return { content: [{ type: "text", text: "started" }], details: { id: assignment.runId } };
       },
     });
@@ -300,6 +307,94 @@ describe("reconnecting a director queue", () => {
     assert.deepEqual(queued(), ["w2"]);
     assert.equal(board().attempt("T2"), undefined);
     assert.deepEqual(launches, ["w1"]);
+  });
+
+  /** w1 runs, w2 and w3 are queued, and a director turn that has already called director_task is held open. */
+  async function heldTurn(w: World) {
+    await runningAndQueued(w);
+    await director(w, create(3), assign(3));
+    const hold = Promise.withResolvers<void>();
+    let held = false;
+    w.pi.on("turn_end", () => ((held = true), hold.promise));
+    respond(w, task({ action: "show" })); // aborted before a second request
+    const turn = w.session.prompt("go");
+    await until(() => held);
+    return {
+      /** Esc; the turn stays open, still unwinding, until `end`. */
+      abort: () => {
+        const aborted = w.session.abort();
+        return { end: async () => { hold.resolve(); await aborted; await turn; await tick(); } };
+      },
+    };
+  }
+
+  /** w3 is still queued and unasked, then starts once after a reconnect. */
+  async function restIsDisconnected(w: World) {
+    assert.deepEqual(asked, ["w1", "w2"]);
+    assert.deepEqual(queued(), ["w3"]);
+    assert.equal(w.notes.filter((n) => /disconnected: turn interrupted during dispatch/.test(n)).length, 1, "reported once");
+    w.wake();
+    await tick();
+    assert.deepEqual(asked, ["w1", "w2"], "a later wake doesn't use the old context");
+    await reconnect(w);
+    assert.deepEqual(launches, ["w1", "w2", "w3"]);
+    assert.deepEqual(w.errors, []);
+  }
+
+  it("Esc during a launch that a finished worker started keeps that launch and holds the next", async () => {
+    const w = await start(SessionManager.inMemory(dir));
+    const turn = await heldTurn(w);
+    const pane = Promise.withResolvers<void>();
+    opening = pane.promise;
+    await cmd(w, "limit 3");
+    live.delete("w1");
+    w.wake();
+    await until(() => launches.length === 2);
+    const { end } = turn.abort();
+    pane.resolve();
+    await end();
+    assert.equal(board().attempt("T2")?.status, "running", "the committed launch completed");
+    assert.equal(board().attempt("T2")?.runId, live.get("w2"));
+    await restIsDisconnected(w);
+  });
+
+  it("Esc during a launch that show started keeps that launch and holds the next", async () => {
+    const w = await start(SessionManager.inMemory(dir));
+    await runningAndQueued(w);
+    await director(w, create(3), assign(3));
+    await w.session.reload();
+    await cmd(w, "limit 3");
+    const pane = Promise.withResolvers<void>();
+    opening = pane.promise;
+    const hold = Promise.withResolvers<void>();
+    w.pi.on("turn_end", () => hold.promise);
+    respond(w, task({ action: "show" })); // aborted before a second request
+    const turn = w.session.prompt("go");
+    await until(() => launches.length === 2);
+    const aborted = w.session.abort();
+    pane.resolve();
+    hold.resolve();
+    await Promise.all([aborted, turn]);
+    await tick();
+    assert.equal(board().attempt("T2")?.status, "running");
+    await restIsDisconnected(w);
+  });
+
+  it("starts nothing when a worker finishes while an aborted turn is still unwinding", async () => {
+    const w = await start(SessionManager.inMemory(dir));
+    const turn = await heldTurn(w);
+    const { end } = turn.abort();
+    await cmd(w, "limit 3"); // also wakes the queue
+    live.delete("w1");
+    w.wake();
+    await tick();
+    await end();
+    assert.deepEqual(asked, ["w1"], "no permission prompt either");
+    assert.deepEqual(queued(), ["w2", "w3"]);
+    assert.equal(board().attempt("T2"), undefined);
+    assert.match(w.notes.at(-1)!, /disconnected: turn interrupted during dispatch/);
+    await reconnect(w);
+    assert.deepEqual(launches, ["w1", "w2", "w3"]);
   });
 
   it("still applies the current permissions: a refusal is a failed launch, not a bypass", async () => {
