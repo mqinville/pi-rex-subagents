@@ -11,14 +11,17 @@
  * No Rex calls live here (see rex.ts).
  */
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -85,35 +88,137 @@ export function listOwnedBlocks(stateDir: string): OwnedBlockRecord[] {
 
 // ── Cross-process lock ──────────────────────────────────────────────────────
 
-const LOCK_STALE_MS = 15_000;
+/** Longer than any one holder needs: a spawn is up to three Rex calls of 20s each. */
+const LOCK_TIMEOUT_MS = 120_000;
+/** A lock directory made by an older version names no owner. Only its age can tell that it was abandoned. */
+const LEGACY_LOCK_STALE_MS = 10 * 60_000;
 
-/** Run `fn` while holding a mkdir-based lock. Stale locks are broken after 15s. */
-export async function withFileLock<T>(lockDir: string, name: string, fn: () => Promise<T>): Promise<T> {
+interface LockOwner {
+  token: string;
+  pid: number;
+  /** Tells the process from a later one with the same PID. Null when unknown. */
+  start: string | null;
+}
+
+/** When a process started, in a form that never changes while it runs. Null when unknown. */
+function processStart(pid: number): string | null {
+  try {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;
+    }
+    const out = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+      env: { LC_ALL: "C", TZ: "UTC" },
+    });
+    return out.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+let ownStart: string | null | undefined;
+
+/** False only when the owner is certainly gone. `thorough` also catches a reused PID, at the cost of running ps. */
+function lockOwnerAlive(owner: LockOwner, thorough: boolean): boolean {
+  try {
+    process.kill(owner.pid, 0);
+  } catch (e: any) {
+    if (e?.code === "ESRCH") return false;
+  }
+  if (!thorough || !owner.start) return true;
+  const start = processStart(owner.pid);
+  return !start || start === owner.start;
+}
+
+/** The lock's owner, null if there is no lock file, or "unknown" for one we can't read an owner from. */
+function readLockOwner(path: string): LockOwner | "unknown" | null {
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (e: any) {
+    if (e?.code === "ENOENT") return null;
+    if (e?.code === "EISDIR") return "unknown";
+    throw e;
+  }
+  try {
+    const o = JSON.parse(raw);
+    if (/^[0-9a-f-]{36}$/.test(o?.token) && Number.isSafeInteger(o.pid) && o.pid > 0) return o;
+  } catch {}
+  return "unknown";
+}
+
+/** Remove an abandoned lock directory of an older version. rmdir can't touch a lock file that replaced it. */
+function clearLegacyLock(path: string): boolean {
+  try {
+    const st = lstatSync(path);
+    if (!st.isDirectory() || Date.now() - st.mtimeMs < LEGACY_LOCK_STALE_MS) return false;
+    rmdirSync(path);
+    return true;
+  } catch (e: any) {
+    if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return true; // changed meanwhile: look again
+    throw e;
+  }
+}
+
+/**
+ * Run `fn` while holding a lock shared by every pi process.
+ *
+ * The lock is a file that names its owner, put in place in one step with
+ * link(). Only the owner ever removes it, so nobody can remove a lock that
+ * someone else has just taken. A lock left by a dead process therefore stays:
+ * its successor locks `<lock>.<dead owner's token>` instead, which link() again
+ * grants to one process only. A live owner is waited for, whatever the lock's
+ * age. If it takes too long, or the lock can't be created, this throws and
+ * `fn` does not run.
+ */
+export async function withFileLock<T>(
+  lockDir: string,
+  name: string,
+  fn: () => Promise<T>,
+  timeoutMs = LOCK_TIMEOUT_MS,
+): Promise<T> {
   mkdirSync(lockDir, { recursive: true });
-  const path = join(lockDir, `${name.replace(/[^A-Za-z0-9_.-]/g, "_")}.lock`);
-  const deadline = Date.now() + 30_000;
-  for (;;) {
-    try {
-      mkdirSync(path);
-      break;
-    } catch {
-      try {
-        if (Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS) {
-          rmSync(path, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        continue;
+  const root = join(lockDir, `${name.replace(/[^A-Za-z0-9_.-]/g, "_")}.lock`);
+  if (ownStart === undefined) ownStart = processStart(process.pid);
+  const me: LockOwner = { token: randomUUID(), pid: process.pid, start: ownStart };
+  const draft = join(lockDir, `.${me.token}.tmp`);
+  const deadline = performance.now() + timeoutMs;
+  let path = root;
+  try {
+    writeFileSync(draft, JSON.stringify(me), { encoding: "utf8", flag: "wx" });
+    for (let poll = 0; ; poll++) {
+      // Follow the chain of dead owners to the lock that counts.
+      let owner: LockOwner | "unknown" | null;
+      path = root;
+      while ((owner = readLockOwner(path)) && owner !== "unknown" && !lockOwnerAlive(owner, poll % 20 === 0)) {
+        path = `${root}.${owner.token}`;
       }
-      if (Date.now() > deadline) break; // proceed without the lock rather than hang
+      if (!owner) {
+        try {
+          linkSync(draft, path);
+          break;
+        } catch (e: any) {
+          if (e?.code !== "EEXIST") throw e;
+        }
+      } else if (owner === "unknown" && clearLegacyLock(path)) continue;
+      if (performance.now() >= deadline) {
+        const holder = owner && owner !== "unknown" ? `pi process ${owner.pid}` : "an unknown process";
+        throw new Error(`Timed out waiting for ${path}, held by ${holder}. Remove it only if no pi process is using it.`);
+      }
       await new Promise((r) => setTimeout(r, 50));
     }
+  } finally {
+    rmSync(draft, { force: true });
   }
   try {
     return await fn();
   } finally {
     try {
-      rmSync(path, { recursive: true, force: true });
+      const owner = readLockOwner(path);
+      if (owner && owner !== "unknown" && owner.token === me.token) unlinkSync(path);
     } catch {}
   }
 }

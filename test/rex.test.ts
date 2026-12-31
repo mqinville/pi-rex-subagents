@@ -5,9 +5,10 @@
  */
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { EventEmitter, once } from "node:events";
+import { execFileSync, spawn as spawnChild, spawnSync, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -673,6 +674,114 @@ describe("state.ts", () => {
     } finally {
       rmSync(d, { recursive: true, force: true });
     }
+  });
+});
+
+describe("withFileLock across processes (#6)", () => {
+  const STATE = new URL("../pi-extension/subagents/state.ts", import.meta.url).href;
+  const LONG_AGO = new Date("2020-01-01");
+  let d: string;
+  let lock: string;
+  const children: ChildProcess[] = [];
+
+  beforeEach(() => {
+    d = tmp();
+    lock = join(d, "k.lock");
+  });
+  afterEach(() => {
+    for (const c of children.splice(0)) c.kill("SIGKILL");
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  /** Another process running `body`, which can use withFileLock, fs and `d`. */
+  function child(body: string): ChildProcess {
+    const c = spawnChild(process.execPath, ["--no-warnings", "--input-type=module", "-e",
+      `import fs from "node:fs"; import { withFileLock } from ${JSON.stringify(STATE)}; const d = ${JSON.stringify(d)}; ${body}`],
+      { stdio: ["ignore", "pipe", "inherit"] });
+    children.push(c);
+    return c;
+  }
+  async function holder(): Promise<ChildProcess> {
+    const c = child(`await withFileLock(d, "k", async () => { console.log("held"); await new Promise((r) => setTimeout(r, 60000)); });`);
+    await once(c.stdout!, "data");
+    return c;
+  }
+  async function crash(c: ChildProcess): Promise<void> {
+    const exited = once(c, "exit");
+    c.kill("SIGKILL");
+    await exited;
+  }
+  const take = (timeoutMs?: number) => withFileLock(d, "k", async () => "ran", timeoutMs);
+  const refuses = async (timeoutMs = 120) => {
+    let ran = false;
+    await assert.rejects(withFileLock(d, "k", async () => { ran = true; }, timeoutMs), /Timed out waiting for .*k\.lock/);
+    assert.equal(ran, false, "nothing runs without the lock");
+  };
+
+  it("never breaks a live process's lock for its age, and recovers it once that process crashed", { timeout: 20_000 }, async () => {
+    const c = await holder();
+    utimesSync(lock, LONG_AGO, LONG_AGO);
+    const before = readFileSync(lock, "utf8");
+    await refuses();
+    assert.equal(readFileSync(lock, "utf8"), before, "the waiter left it alone");
+    await crash(c);
+    assert.equal(await take(2000), "ran");
+    // The successor can crash as well.
+    await crash(await holder());
+    assert.equal(await take(2000), "ran");
+    assert.deepEqual(readdirSync(d).filter((f) => f.endsWith(".tmp")), []);
+  });
+
+  it("recognizes a dead owner whose PID is in use again", async () => {
+    writeFileSync(lock, JSON.stringify({ token: randomUUID(), pid: process.pid, start: "another start" }));
+    assert.equal(await take(1000), "ran");
+    // Without a start to compare, a live PID counts as the owner.
+    rmSync(d, { recursive: true });
+    mkdirSync(d);
+    writeFileSync(lock, JSON.stringify({ token: randomUUID(), pid: process.pid, start: null }));
+    await refuses();
+  });
+
+  it("lets processes that find the same dead lock in one at a time", { timeout: 30_000 }, async () => {
+    await crash(await holder());
+    writeFileSync(join(d, "count"), "0");
+    const workers = Array.from({ length: 4 }, () => child(`
+      for (let i = 0; i < 10; i++) await withFileLock(d, "k", async () => {
+        const n = Number(fs.readFileSync(d + "/count", "utf8"));
+        await new Promise((r) => setTimeout(r, 2));
+        fs.writeFileSync(d + "/count", String(n + 1));
+      });`));
+    for (const [code] of await Promise.all(workers.map((w) => once(w, "exit")))) assert.equal(code, 0);
+    assert.equal(readFileSync(join(d, "count"), "utf8"), "40", "no update was lost");
+  });
+
+  it("releases only its own lock, also when fn throws", async () => {
+    const other = JSON.stringify({ token: randomUUID(), pid: process.pid, start: null });
+    await withFileLock(d, "k", async () => writeFileSync(lock, other));
+    assert.equal(readFileSync(lock, "utf8"), other, "someone else's lock stays");
+    rmSync(lock);
+    await assert.rejects(withFileLock(d, "k", async () => { throw new Error("boom"); }), /boom/);
+    assert.equal(existsSync(lock), false);
+  });
+
+  it("waits for an older version's lock directory and removes it only when long abandoned", async () => {
+    mkdirSync(lock);
+    const aMinuteAgo = new Date(Date.now() - 60_000);
+    utimesSync(lock, aMinuteAgo, aMinuteAgo);
+    await refuses();
+    assert.ok(existsSync(lock));
+    utimesSync(lock, LONG_AGO, LONG_AGO);
+    assert.equal(await take(1000), "ran");
+    assert.equal(existsSync(lock), false);
+  });
+
+  it("fails closed on an unreadable owner, and at once when the lock can't be created", { timeout: 5000 }, async () => {
+    writeFileSync(lock, "");
+    utimesSync(lock, LONG_AGO, LONG_AGO);
+    await refuses();
+    let ran = false;
+    await assert.rejects(withFileLock(d, "x".repeat(300), async () => { ran = true; }), { code: "ENAMETOOLONG" });
+    assert.equal(ran, false);
   });
 });
 
