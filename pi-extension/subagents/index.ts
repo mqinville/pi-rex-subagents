@@ -95,6 +95,7 @@ import {
   countSessionEntryLines,
   findLastAssistantMessage,
   getNewEntries,
+  readableNewEntries,
   getSessionId,
   markNameResumed,
   MAX_REGISTRY_TASK_LENGTH,
@@ -1575,14 +1576,21 @@ const messageRecorded = (id: string) => parentKnows((d) => d.messageId === id ||
 /** False for a message whose call was cut off (aborted, or a crashed parent): repeating it must not send it twice. */
 const messageReported = (id: string) => reportedMessages.has(id) || messageRecorded(id);
 
-/** The run was resumed with this text, and has it in its conversation. */
-function readResumeText(run: InboxRun, text: string): boolean {
-  if (run.resumedWith !== text) return false;
+/**
+ * Whether the run was resumed with this text and has it in its conversation.
+ * Undefined only if an intact transcript shows that it never got it: a torn or
+ * unreadable one may have held it.
+ */
+function resumeReceipt(run: InboxRun, text: string): Lost["state"] | undefined {
+  if (run.resumedWith !== text) return undefined;
+  const needle = JSON.stringify(text).slice(1, -1);
   try {
-    return getNewEntries(run.sessionFile, run.entriesBefore ?? 0).some((e: any) =>
-      e.type === "message" && e.message?.role === "user" && JSON.stringify(e.message.content).includes(JSON.stringify(text).slice(1, -1)));
+    const { entries, damaged } = readableNewEntries(run.sessionFile, run.entriesBefore ?? 0);
+    const read = entries.some((e: any) =>
+      e.type === "message" && e.message?.role === "user" && JSON.stringify(e.message.content ?? "").includes(needle));
+    return read ? "read" : damaged ? "uncertain" : undefined;
   } catch {
-    return false;
+    return "uncertain";
   }
 }
 
@@ -1597,9 +1605,10 @@ function lostOutcome(artifactDir: string, sessionFile: string, text: string, cur
     const dir = inboxDir(artifactDir, id);
     const run = readRun(dir);
     if (run?.sessionFile !== sessionFile) continue;
-    const lost = lostMessage(dir, text, workerProbe(run, dir), messageReported)
-      ?? (readResumeText(run, text) && !messageReported(id) ? { id, state: "read" as const } : undefined);
+    const lost = lostMessage(dir, text, workerProbe(run, dir), messageReported);
     if (lost) return lost;
+    const state = messageReported(id) ? undefined : resumeReceipt(run, text);
+    if (state) return { id, state };
   }
   return undefined;
 }

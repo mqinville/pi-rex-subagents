@@ -652,6 +652,27 @@ export function getNewEntries(sessionFile: string, afterLine: number): SessionEn
 }
 
 /**
+ * Like getNewEntries, but one bad line (torn by a crash) does not hide the others.
+ * `damaged`: something is missing, so what is not in `entries` may still have been
+ * written. Throws only if the file can't be read.
+ */
+export function readableNewEntries(sessionFile: string, afterLine: number): { entries: SessionEntry[]; damaged: boolean } {
+  const lines = readFileSync(sessionFile, "utf8").split("\n").filter((line) => line.trim());
+  const entries: SessionEntry[] = [];
+  let damaged = lines.length < afterLine; // it was cut or rewritten: the position means nothing
+  for (const line of lines.slice(afterLine)) {
+    try {
+      const entry = JSON.parse(line);
+      if (typeof entry?.type === "string") entries.push(entry);
+      else damaged = true;
+    } catch {
+      damaged = true;
+    }
+  }
+  return { entries, damaged };
+}
+
+/**
  * Find the last assistant message text in a list of entries.
  *
  * Falls back to the `errorMessage` field when the last assistant message has
