@@ -245,13 +245,21 @@ describe("director mode: command grammar", () => {
     "review", "review 1", "review T1 abc", "review T1 -1", "review T1 2 3", "review T1 99999999999999999999",
     "integrate", "integrate T1", `integrate 1 ${sha}`, "integrate T1 abc1234", `integrate T1 ${sha} now`,
     "cleanup", "cleanup 1", `cleanup T1 ${sha}`, "cleanup T1 force",
+    // An amount or a task ID first: never a prompt, however much follows.
+    "budget 5 dollars per day", "budget $5 for this session only", "budget €5 max per run", "budget USD 5 per day",
+    "budget off for the rest of today", "budget: 5 dollars per day", "budget=5 and then fix the tests",
+    "budget -5 dollars a day", "budget .5 each hour", "limit 5 requests per second in the gateway",
+    "limit 2 then fix the parser", "limit off for now please thanks", "review T1 2 extra", "review T1 and report back",
+    "review T1, then merge it", "review T1-T3 before lunch", "cancel T1 because it is stale", "cancel #T1 right away",
+    "prioritize T2 over everything else",
   ];
   const directives = [
     "status page is broken, fix it", "do something", "do more", "on it: fix the login bug", "off-by-one error in the parser",
     "status: the build fails, fix it", "tasks are failing in CI", "pause button does nothing", "resume the work on the parser",
-    "limit the API to 5 requests per second", "limit 5 requests per second in the gateway", "budget page shows 5 USD twice",
+    "limit the API to 5 requests per second", "budget page shows 5 USD twice",
     "cancel button is broken", "prioritize the failing tests", "review auth.ts", "review the changes from T1",
-    "budgeting screen is wrong", "statuses\nshould refresh", "fix limit 2",
+    "budgeting screen is wrong", "budget off-by-one error in the totals", "review t1.ts for leaks",
+    "limit retries to 3", "cancel the T1 button handler", "statuses\nshould refresh", "fix limit 2",
   ];
 
   it("tells commands, mistyped commands and directives apart", () => {

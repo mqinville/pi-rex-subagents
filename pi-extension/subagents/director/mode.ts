@@ -166,7 +166,8 @@ function isArgument(token: string): boolean {
 /**
  * Split the command's input into a command, a mistyped command (rejected, never sent to the model)
  * or a directive. A sentence that merely starts with a command word ("status page is broken") is a
- * directive; integrate and cleanup are approvals, so their words are always reserved.
+ * directive, unless what follows is an amount (limit, budget) or a task ID (review, cancel,
+ * prioritize). integrate and cleanup are approvals, so their words are always reserved.
  */
 export function parseCommand(input: string): ParsedCommand {
   const text = input.trim().toLowerCase();
@@ -183,15 +184,18 @@ export function parseCommand(input: string): ParsedCommand {
     return { kind: workspace ? "workspace" : "control", input: text };
   }
 
-  const [first = ""] = args;
+  const first = (args[0] ?? "").replace(/^[("'`#[]+/, "");
+  const amount = word === "limit" || word === "budget";
+  const onTask = word === "cancel" || word === "prioritize" || word === "review";
   const attempt =
     word === "integrate" ||
     word === "cleanup" ||
     args.every(isArgument) ||
-    // "limit 5 widgets", "budget abc", "cancel everything", "review T1 again"
-    ((word === "limit" || word === "budget") && (args.length === 1 || (args.length === 2 && /^[-+]?[$€£]?\.?\d|^[$€£]|^off$/.test(first)))) ||
-    ((word === "cancel" || word === "prioritize") && args.length === 1) ||
-    ((word === "cancel" || word === "prioritize" || word === "review") && args.length <= 2 && /^t\d+\b/.test(first));
+    // However much follows: "budget 5 dollars per day", "limit off for now", "review T1 2 extra".
+    (amount && /^(?:[-+=]*\.?\d|[-+]?[$€£]|(?:off|usd|eur|cad|gbp)(?![\w-]))/.test(first)) ||
+    (onTask && /^t\d+(?!\.\w)/.test(first)) ||
+    // "budget abc", "cancel everything"
+    ((amount || word === "cancel" || word === "prioritize") && args.length === 1);
   return attempt ? { kind: "invalid", usage: USAGE[word] } : { kind: "directive" };
 }
 
