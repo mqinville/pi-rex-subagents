@@ -749,31 +749,19 @@ export async function spawnSubagentBlock(
   return result;
 }
 
-/** Longest a close waits for the layout lock. Shutdown gives all its closes 5s. */
-const CLOSE_LOCK_WAIT_MS = 3000;
-
 /**
  * Close a subagent block (best effort), forget it, and re-even the rest.
  *
- * Closing a pane removes a split, so it waits for any spawn that is about to
- * anchor on that split. Such a spawn can't simply be retried: Rex may already
- * have created its block when it answers "split not found" (docs/rex-notes.md,
- * item 10). A lock that stays held never keeps the pane open, though.
+ * Closing a pane removes a split, so it waits its turn behind any spawn that is
+ * about to anchor on that split. Such a spawn can't simply be retried: Rex may
+ * already have created its block when it answers "split not found". See
+ * docs/rex-notes.md, item 10, also for the limits of the cross-process lock.
  */
 export async function closeSubagentBlock(ctx: GroupContext, blockId: string): Promise<void> {
   unregisterOwnedBlock(ctx.stateDir, blockId);
-  let closing: Promise<void> | undefined;
-  const close = () => (closing ??= closeBlock(blockId));
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
-      withLayoutLock(ctx, close),
-      new Promise<void>((resolve, reject) => {
-        timer = setTimeout(() => close().then(resolve, reject), CLOSE_LOCK_WAIT_MS);
-      }),
-    ]);
+    await withLayoutLock(ctx, () => closeBlock(blockId));
   } finally {
-    clearTimeout(timer);
     scheduleRebalance(ctx);
   }
 }

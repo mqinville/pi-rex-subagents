@@ -31,7 +31,6 @@ import {
   spawnSubagentBlock,
   closeSubagentBlock,
   waitForBlock,
-  withLayoutLock,
   type GroupContext,
   type LayoutNode,
 } from "../pi-extension/subagents/rex.ts";
@@ -368,17 +367,44 @@ describe("rex.ts spawning (FakeRex)", () => {
     assert.deepEqual(fake.leaves(fake.floatingLayers()[0].layout), [a.blockId, next.blockId]);
   });
 
-  it("closes a pane once even when the layout lock stays held", async () => {
+  it("a close waits for a spawn that Rex takes 20s to answer (#6)", { timeout: 10_000 }, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const settle = async () => {
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    };
     const ctx = makeCtx(stateDir);
     const a = await spawnSubagentBlock(ctx, spec("a"), { name: "a" });
-    let release!: () => void;
-    const held = withLayoutLock(ctx, () => new Promise<void>((r) => (release = r)));
-    await closeSubagentBlock(ctx, a.blockId);
-    assert.ok(fake.closed.has(a.blockId));
-    release();
-    await held;
-    await withLayoutLock(ctx, async () => {}); // the queued close has had its turn
-    assert.equal(fake.calls.filter((c) => c.method === "block.close").length, 1);
+    const b = await spawnSubagentBlock(ctx, spec("b"), { name: "b" });
+    fake.calls = [];
+    let answer!: () => void;
+    const slow = new Promise<void>((r) => (answer = r));
+    let splitSent = false;
+    __setRexRunner(async (args) => {
+      if (args[4] === "session.new_split") {
+        splitSent = true;
+        await slow;
+      }
+      return fake.runner(args);
+    });
+    const spawning = spawnSubagentBlock(ctx, spec("c"), { name: "c" });
+    let closing: Promise<void> | undefined;
+    try {
+      await settle();
+      assert.ok(splitSent);
+      closing = closeSubagentBlock(ctx, b.blockId);
+      for (let s = 0; s < 20; s++) {
+        t.mock.timers.tick(1000);
+        await settle();
+      }
+      assert.deepEqual(layoutCalls(), [], "still waiting after 20s");
+    } finally {
+      answer(); // or a failure here would hold the layout lock for every later test
+      await Promise.allSettled([spawning, closing]);
+    }
+    const c = await spawning;
+    await closing;
+    assert.deepEqual(layoutCalls(), ["session.new_split", "block.close"]);
+    assert.deepEqual(fake.leaves(fake.floatingLayers()[0].layout), [a.blockId, c.blockId]);
   });
 
   it("a nested spawn splits into the layer its parent subagent is in", async () => {

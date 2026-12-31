@@ -161,6 +161,9 @@ this way, and for 164 of them the event stream showed a `block_created` (then `b
 The new block's program (`touch`) never got to run, but Rex doesn't promise that. **So "split not found" doesn't
 prove that nothing was started, and the extension never retries it.** Instead, `closeSubagentBlock` takes the
 layout lock, so the extension's own closes can't land between a spawn's `session.view` and its `new_split`.
+It waits for the lock without a shortcut, because Rex can take many seconds to answer. Two limits remain: the lock file
+is taken over after 15s, so a close from *another* pi process can still land in a spawn slower than that, and a nested pi
+that is shutting down gives its closes 5s, so panes can stay open if the lock is held longer.
 A pane the user closes in that moment (tens of milliseconds) still fails the launch, which is reported once.
 `block.close` returns after the view has changed.
 
