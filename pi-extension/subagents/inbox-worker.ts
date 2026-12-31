@@ -1,6 +1,7 @@
 /**
  * The worker's side of its inbox (see inbox.ts): accept messages meant for this
- * exact process, and hand them to pi where it can take them.
+ * exact process, and hand them to pi where it can take them. Also answers the
+ * parent's requests to stop the current turn (interrupt.ts).
  *
  * Accepted messages wait here, not in pi's steering queue: pi drops or moves
  * queued messages into the input box on Escape. They enter the conversation
@@ -18,6 +19,7 @@ import {
   claimInbox, closeInbox, INBOX_ENTRY, listInbox, moveMessage, processInstance, readMessage, samePath, takeWake,
   type InboxAddress, type InboxFile, type InboxMessage, type RefusalReason,
 } from "./inbox.ts";
+import { answerStops } from "./interrupt.ts";
 
 /** Safety net behind fs.watch, which may miss or merge events. */
 const SCAN_MS = 1000;
@@ -64,6 +66,8 @@ export class InboxWorker {
   #stoppedAt = 0;
   /** The latest run was stopped or has settled. Between a failed run and its retry it is neither. */
   #over = false;
+  /** When the current run began. A retry or continuation belongs to the run before it. */
+  #runningSince: number | undefined;
   #shown: string | undefined;
   #timer: NodeJS.Timeout | undefined;
   #watcher: FSWatcher | undefined;
@@ -110,6 +114,8 @@ export class InboxWorker {
     this.#started = true;
     this.#park(false);
     this.#woken = false;
+    if (this.#over) this.#runningSince = undefined;
+    this.#runningSince ??= Date.now();
     this.#over = false;
     this.#stoppedAt = 0;
     for (const held of this.#held) held.late = false;
@@ -227,6 +233,20 @@ export class InboxWorker {
 
   #scan(): void {
     if (!this.#serving) return;
+    this.#accept(); // first: a message sent before a stop must not undo it
+    try {
+      answerStops(this.#dir, (r) => {
+        if ((["run", "parent", "session"] as const).some((k) => r[k] !== this.#me[k])) return "identity";
+        if (!this.#here()) return "conversation";
+        if (this.#ctx!.isIdle()) return "idle";
+        // Over, but not idle: that run is still stopping, or the next one is about to start.
+        const starting = this.#over && !this.#ctx!.signal?.aborted;
+        return starting || this.#runningSince === undefined || this.#runningSince >= r.seenAt ? "later" : "stopping";
+      }, () => this.#ctx!.abort());
+    } catch {} // a stale ctx: the next instance answers. Or the inbox is gone.
+  }
+
+  #accept(): void {
     let files: InboxFile[];
     try {
       files = listInbox(this.#dir);

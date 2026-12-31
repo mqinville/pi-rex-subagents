@@ -3,29 +3,123 @@
  * hung tool call) while keeping its session and pane, then optionally hand it
  * new instructions.
  *
- * Mechanism: press Escape once in the subagent's pane, exactly as a user would.
- * pi aborts the run on Escape: the running tool call is cancelled and its
- * process tree killed. Messages the subagent accepted but had not read stay in
- * its inbox queue (inbox-worker.ts). The
- * child's `agent_settled` handler parks an aborted run as `waiting` without
- * auto-exiting, so no result is sent to the parent.
+ * Mechanism: a stop request in the run's inbox directory. The worker checks in
+ * one synchronous step that the request is for this run, for the conversation
+ * its pane shows, and for the turn that was in progress when the interrupt was
+ * called, and then aborts with `ctx.abort()`: in pi the same as Escape while it
+ * works. The running tool call is cancelled and its process tree killed. A key
+ * press can't be used: it reaches whatever the pane shows when it arrives.
+ *
+ *   stop-<id>.new ──worker──▶ stop-<id>.<answer>
+ *                 └─parent──▶ removed (no answer in time, or the call was aborted)
+ *
+ * Only one side can win the file, so a request that was given up can't stop
+ * anything later. If the parent dies before taking it back, it expires.
+ *
+ * Messages the subagent accepted but had not read stay in its inbox queue
+ * (inbox-worker.ts). The child's `agent_settled` handler parks an aborted run
+ * as `waiting` without auto-exiting, so no result is sent to the parent.
  *
  * The stop is confirmed from the child's activity file (phase leaves `active`),
  * never assumed. Only then is the optional message sent, through the normal
  * steer path. Unread earlier messages go ahead of it, in the same turn.
  *
- * Escape is sent only while the child reports `active`, and only once per
- * call: two Escapes within 500 ms on an idle, empty pi editor open pi's
- * `/tree` (or `/fork`) selector.
- *
- * Pure logic with injected I/O so it can be unit-tested without Rex.
+ * interruptSubagent() is pure logic with injected I/O, to be unit-tested
+ * without a worker.
  */
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
+import { inboxClosed, type InboxAddress } from "./inbox.ts";
 import type { ActivityReadResult, SubagentActivityState } from "./activity.ts";
 
 /** How long to wait for the child to report that its turn stopped. */
 export const INTERRUPT_CONFIRM_TIMEOUT_MS = 8_000;
 /** How often to re-read the activity file while waiting. */
 export const INTERRUPT_POLL_MS = 200;
+/** How long the worker may take to answer a stop request. */
+export const STOP_ANSWER_MS = 5_000;
+
+// ── The stop request ──
+
+const STOP_ANSWERS = [
+  "stopping", // it was this turn, and it has been aborted
+  "idle", // nothing is running
+  "later", // the turn it was meant for is over; another one is running or starting
+  "conversation", // the pane shows another conversation
+  "identity", // not this run, or unreadable
+  "expired", // found too late
+] as const;
+type WorkerAnswer = (typeof STOP_ANSWERS)[number];
+/** What became of a stop request. `unanswered` and `closed`: withdrawn, so it can't take effect any more. */
+export type StopAnswer = WorkerAnswer | "unanswered" | "closed";
+
+type StopAddress = Pick<InboxAddress, "run" | "parent" | "session">;
+
+export interface StopRequest extends StopAddress {
+  /** When the interrupt was called. Only a turn that started before is meant. */
+  seenAt: number;
+  expiresAt: number;
+}
+
+/** The parent's side: ask the worker to stop, and wait until it answered or the request is taken back. */
+export async function requestStop(
+  dir: string, to: StopAddress, seenAt: number, opts: { signal?: AbortSignal; answerMs?: number } = {},
+): Promise<StopAnswer> {
+  if (inboxClosed(dir)) return "closed";
+  const answerMs = opts.answerMs ?? STOP_ANSWER_MS;
+  const base = join(dir, `stop-${randomUUID()}`);
+  const request: StopRequest = { run: to.run, parent: to.parent, session: to.session, seenAt, expiresAt: Date.now() + answerMs };
+  const answered = () => {
+    const answer = STOP_ANSWERS.find((a) => existsSync(`${base}.${a}`));
+    if (answer) rmSync(`${base}.${answer}`, { force: true });
+    return answer;
+  };
+  writeFileSync(`${base}.tmp`, JSON.stringify(request), { mode: 0o600 });
+  renameSync(`${base}.tmp`, `${base}.new`);
+  const deadline = performance.now() + answerMs; // a clock change must not prolong it
+  for (let wait = 2; ; wait = Math.min(100, wait * 1.5)) {
+    await new Promise((r) => setTimeout(r, wait));
+    const answer = answered();
+    if (answer) return answer;
+    const closed = inboxClosed(dir);
+    if (!closed && !opts.signal?.aborted && performance.now() < deadline) continue;
+    try {
+      unlinkSync(`${base}.new`);
+    } catch {
+      const late = answered(); // the worker was faster
+      if (late) return late;
+      throw new Error("the stop request is gone, and it is unknown whether it took effect");
+    }
+    return closed ? "closed" : "unanswered";
+  }
+}
+
+/**
+ * The worker's side: answer every waiting request. `decide` and `abort` must
+ * not wait for anything, so that nothing can change between them.
+ */
+export function answerStops(dir: string, decide: (request: StopRequest) => WorkerAnswer, abort: () => void): void {
+  for (const file of readdirSync(dir)) {
+    if (!file.startsWith("stop-") || !file.endsWith(".new")) continue;
+    const path = join(dir, file);
+    let request: StopRequest | null = null;
+    try {
+      request = JSON.parse(readFileSync(path, "utf8"));
+    } catch {}
+    const valid = request && Number.isFinite(request.seenAt) && Number.isFinite(request.expiresAt);
+    const answer = !valid ? "identity" : Date.now() >= request!.expiresAt ? "expired" : decide(request!);
+    try {
+      renameSync(path, path.replace(/new$/, answer));
+    } catch {
+      continue; // taken back just now
+    }
+    if (answer === "stopping") abort();
+  }
+}
+
+// ── The interrupt ──
 
 export interface InterruptTarget {
   name: string;
@@ -33,7 +127,7 @@ export interface InterruptTarget {
   cli?: string;
   /** The subagent's agent definition lets it spawn subagents of its own. */
   canSpawn?: boolean;
-  /** It has an inbox. Without one its pane may show another conversation, so no key is sent. */
+  /** It has an inbox. Without one it can't check which conversation a stop is meant for. */
   inbox?: boolean;
 }
 
@@ -41,7 +135,8 @@ export interface InterruptDeps {
   readActivity(): ActivityReadResult;
   /** True while the subagent is parked on an unanswered `ask_question`. */
   isAsking(): boolean;
-  sendEscape(): Promise<void>;
+  /** Have the worker stop the turn that was in progress at `seenAt`. See requestStop(). */
+  requestStop(seenAt: number): Promise<StopAnswer>;
   /** Deliver `message` through the normal steer path. */
   deliver(message: string): Promise<{ ok: true; delivery?: { state: string } } | { error: string; delivery?: { state: string } }>;
   sleep(ms: number): Promise<void>;
@@ -55,15 +150,18 @@ export type InterruptStatus =
   | "idle" // nothing was running; a given message was delivered as a normal steer
   | "finished" // the subagent finished (or is exiting) on its own
   | "asking" // parked on ask_question; nothing sent
-  | "not-confirmed" // Escape sent, but no stop seen within the time limit
+  | "not-confirmed" // the worker aborted its turn, but no stop seen within the time limit
+  | "other-conversation" // the pane shows another conversation; nothing stopped
+  | "not-taken" // the worker did not take the request, or its turn was over; nothing stopped
   | "unsupported" // Claude Code subagent, or one from an older version
   | "unknown-state" // activity file unreadable; nothing sent
-  | "error"; // Rex failure
+  | "error"; // the request failed, or its outcome is unknown
 
 export interface InterruptOutcome {
   status: InterruptStatus;
   text: string;
-  escapeSent: boolean;
+  /** The worker checked the request and aborted its turn. */
+  stopTaken: boolean;
   messageDelivered: boolean;
 }
 
@@ -95,10 +193,10 @@ export async function interruptSubagent(
   const message = rawMessage?.trim() || undefined;
   const timeoutMs = deps.timeoutMs ?? INTERRUPT_CONFIRM_TIMEOUT_MS;
   const pollMs = deps.pollMs ?? INTERRUPT_POLL_MS;
-  const out = (status: InterruptStatus, text: string, escapeSent = false, messageDelivered = false): InterruptOutcome => ({
+  const out = (status: InterruptStatus, text: string, stopTaken = false, messageDelivered = false): InterruptOutcome => ({
     status,
     text,
-    escapeSent,
+    stopTaken,
     messageDelivered,
   });
 
@@ -112,7 +210,7 @@ export async function interruptSubagent(
   if (!target.inbox) {
     return out(
       "unsupported",
-      `"${name}" was started by an older version of this extension, so it can't be verified which conversation its pane shows now, and Escape could stop the wrong one. ` +
+      `"${name}" was started by an older version of this extension, so it can't be verified which conversation its pane shows now, and the wrong one could be stopped. ` +
         `Nothing was sent. Ask the user to look at its pane and press Escape there, or wait for its result.`,
     );
   }
@@ -125,6 +223,7 @@ export async function interruptSubagent(
     );
   }
 
+  const seenAt = deps.now(); // before looking: a turn that starts after this is not meant
   const first = deps.readActivity();
   if (!first.ok) {
     return out(
@@ -143,36 +242,75 @@ export async function interruptSubagent(
     );
   }
 
-  if (phase !== "active") {
-    // starting / waiting: nothing to cancel.
+  /** Nothing to cancel. A given message is still sent, as a normal one. */
+  const notWorking = async (state: string): Promise<InterruptOutcome> => {
     if (!message) {
       return out(
         "idle",
-        `"${name}" is not working (it is ${phase}); there was nothing to interrupt and nothing was sent. ` +
+        `"${name}" is not working (it is ${state}); there was nothing to interrupt and nothing was sent. ` +
           `Continue it with subagent_message({ name: "${name}", message }).`,
       );
     }
     const sent = await deps.deliver(message);
     if ("error" in sent) {
-      return out("error", `"${name}" is not working (it is ${phase}), so nothing was interrupted. ${sent.error}`);
+      return out("error", `"${name}" is not working (it is ${state}), so nothing was interrupted. ${sent.error}`);
     }
     return out(
       "idle",
-      `"${name}" was not working (it was ${phase}), so nothing was interrupted. Your instructions were still sent, the same as with subagent_message: ${sentAs(sent)}. ` +
+      `"${name}" was not working (it was ${state}), so nothing was interrupted. Your instructions were still sent, the same as with subagent_message: ${sentAs(sent)}. ` +
         `Wait for its next result.`,
       false,
       true,
     );
-  }
+  };
+  if (phase !== "active") return notWorking(phase);
 
   const wasDoing = describeActivity(first.activity);
+  let answer: StopAnswer;
   try {
-    await deps.sendEscape();
+    answer = await deps.requestStop(seenAt);
   } catch (error: any) {
     return out(
       "error",
-      `Could not send Escape to "${name}" via Rex: ${error?.message ?? String(error)}. Nothing was interrupted and your message was not sent.`,
+      `Could not interrupt "${name}": ${error?.message ?? String(error)}. Your message was not sent. Look at its state with subagent_status before trying again.`,
     );
+  }
+  const unsent = message ? " Your message was not sent." : "";
+  if (answer === "conversation") {
+    return out(
+      "other-conversation",
+      `The pane of "${name}" shows a different conversation now (/new, /resume or /fork), and that one is working. Nothing was stopped.${unsent} ` +
+        `The subagent's own turn ended when the pane was switched. Tell the user; its conversation continues once the pane is switched back with /resume, or once it is closed and you use subagent_message.`,
+    );
+  }
+  if (answer === "closed") {
+    return out(
+      "finished",
+      `"${name}" has just finished its work and is exiting. Nothing was stopped.${unsent} Its result arrives as usual; ` +
+        `after that, subagent_message({ name: "${name}", message }) resumes it.`,
+    );
+  }
+  if (answer === "later") {
+    return out(
+      "not-taken",
+      `The turn "${name}" was working on ended before it could be stopped, and the next one has begun. Nothing was stopped.${unsent} ` +
+        `Check what it does now (subagent_status) before interrupting again.`,
+    );
+  }
+  if (answer !== "stopping" && answer !== "idle") {
+    return out(
+      "not-taken",
+      `"${name}" did not take the stop request${answer === "identity" ? ": the process there is not the run it was meant for" : ` in time, so it was withdrawn and can't take effect later`}. ` +
+        `Nothing was stopped.${unsent} The process may be suspended or blocked, or run an older version of this extension. ` +
+        `Ask the user to look at its pane and, if it still shows this subagent's work, press Escape there.`,
+    );
+  }
+  if (answer === "idle") {
+    // It stopped by itself since we looked. It may have asked a question: a message would answer it.
+    if (deps.isAsking()) {
+      return out("asking", `"${name}" has just asked a question with ask_question and waits for the answer. Nothing was stopped.${unsent} Answer it with subagent_message.`);
+    }
+    return notWorking("waiting");
   }
 
   const deadline = deps.now() + timeoutMs;
@@ -188,7 +326,7 @@ export async function interruptSubagent(
       const seen = last.ok ? describeActivity(last.activity) : "in an unknown state";
       return out(
         "not-confirmed",
-        `Sent Escape to "${name}", but after ${Math.round(timeoutMs / 1000)}s it still reports ${seen}, so the stop is NOT confirmed. ` +
+        `"${name}" cancelled its turn, but after ${Math.round(timeoutMs / 1000)}s it still reports ${seen}, so the stop is NOT confirmed. ` +
           `Your message was not sent. The tool may be ignoring the cancel; it may still stop later. ` +
           `Do not send another interrupt right away; check again later, or ask the user to look at its pane.`,
         true,

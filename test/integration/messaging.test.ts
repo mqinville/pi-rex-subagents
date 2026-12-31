@@ -47,6 +47,13 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     const block = lab.running(name).blockId;
     api(block, "block.event", { block_id: block, event: { type: "paste", payload: { text } } });
   };
+  /** Enter text in a worker's pane, as its user would. */
+  const submit = async (name: string, text: string) => {
+    type(name, text);
+    await sleep(300);
+    const block = lab.running(name).blockId;
+    execFileSync("rex", ["send-key", "-s", block, "-b", block, "enter"]);
+  };
   const accepted = (r: { text: string; details: any }) => assert.match(r.details?.delivery ?? r.text, /^(accepted|read)$/, r.text);
 
   it("three busy workers each accept their own message, long before they are done", async () => {
@@ -302,6 +309,48 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     assert.match(request.text, /RELOADED-1[\s\S]*RELOADED-2/);
   });
 
+  it("an interrupt never stops another conversation the user opened in the pane", async () => {
+    await busy("moved", "lab-stay");
+    await submit("moved", "/new");
+    await lab.until(() => !lab.activity("moved")?.toolActive, "the worker's own turn to end");
+    await sleep(2000);
+    lab.provider.script("MOVED-OWN-CHAT", (_r, turn) => (turn === 0 ? { bash: waitFor("go-moved-own") } : { text: "ok" }));
+    await submit("moved", "MOVED-OWN-CHAT");
+    // The other conversation reports through the same activity file: only its content tells them apart.
+    await lab.until(() => lab.provider.seen("MOVED-OWN-CHAT").length === 1 && lab.activity("moved")?.toolActive, "the user's own turn to run its tool");
+
+    const results = [
+      await lab.tool("subagent_interrupt", { name: "moved" }),
+      await lab.tool("subagent_interrupt", { name: "moved", message: "MOVED-NEW-PLAN" }),
+    ];
+    await sleep(1000);
+    const working = lab.activity("moved")?.toolActive;
+    writeFileSync(file("go-moved-own"), "");
+    assert.equal(working, true, `the user's own turn was stopped: ${results[0].text}`);
+    const next = await lab.until(() => lab.provider.seen("MOVED-OWN-CHAT")[1], "the user's own turn to go on");
+    assert.match(JSON.stringify(next.messages), /released/, "its tool ran to the end");
+    for (const r of results) {
+      assert.equal(r.details.status, "other-conversation", r.text);
+      assert.equal(r.details.messageDelivered, false);
+      assert.match(r.details.error, /different conversation.*Nothing was stopped/s);
+    }
+    assert.equal(lab.provider.seen("MOVED-NEW-PLAN").length, 0);
+  });
+
+  it("an interrupt a frozen worker did not take is withdrawn: it stops nothing once the worker thaws", async () => {
+    const { release } = await busy("iced");
+    signal("iced", "SIGSTOP");
+    const r = await lab.tool("subagent_interrupt", { name: "iced", message: "ICED-NEW" });
+    signal("iced", "SIGCONT");
+    assert.equal(r.details.status, "not-taken", r.text);
+    assert.match(r.details.error, /withdrawn.*Nothing was stopped/s);
+    await sleep(2500);
+    assert.equal(lab.activity("iced")?.toolActive, true, "still working");
+    release();
+    await lab.waitResult("iced");
+    assert.equal(lab.provider.seen("ICED-NEW").length, 0);
+  });
+
   it("a message during compaction waits for it", async () => {
     lab.provider.script("COMPACT-ME", async (r) => {
       if (JSON.stringify(r.messages).includes("summar")) await sleep(2500);
@@ -348,15 +397,10 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     assert.equal(lab.running("veteran").inbox, undefined);
     await lab.unload("reload");
     await lab.load("reload", ROOT);
-    const submit = async (text: string) => {
-      type("veteran", text);
-      await sleep(300);
-      execFileSync("rex", ["send-key", "-s", lab.running("veteran").blockId, "-b", lab.running("veteran").blockId, "enter"]);
-    };
     // The user moves the pane to another conversation, and works there. Its activity file looks as before.
-    await submit("/new");
+    await submit("veteran", "/new");
     await sleep(2000);
-    await submit("THE-USERS-OWN-CHAT");
+    await submit("veteran", "THE-USERS-OWN-CHAT");
     await lab.until(() => lab.provider.seen("THE-USERS-OWN-CHAT")[0], "the other conversation");
     await lab.waitPhase("veteran", "waiting");
     assert.ok(!lab.transcript("veteran").includes("THE-USERS-OWN-CHAT"));

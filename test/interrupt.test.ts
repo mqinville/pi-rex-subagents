@@ -1,12 +1,14 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
-import { interruptSubagent, type InterruptDeps } from "../pi-extension/subagents/interrupt.ts";
+import { interruptSubagent, requestStop, type InterruptDeps } from "../pi-extension/subagents/interrupt.ts";
+import { InboxWorker } from "../pi-extension/subagents/inbox-worker.ts";
+import { closeInbox } from "../pi-extension/subagents/inbox.ts";
 import { readSubagentActivityFile, type ActivityReadResult } from "../pi-extension/subagents/activity.ts";
 import { createStatusState } from "../pi-extension/subagents/status.ts";
 import { legacyWorker } from "./legacy-worker.ts";
@@ -51,8 +53,9 @@ function fakeDeps(phases: ActivityReadResult[], over: Partial<InterruptDeps> = {
       return r;
     },
     isAsking: () => false,
-    sendEscape: async () => {
-      log.push("escape");
+    requestStop: async () => {
+      log.push("stop");
+      return "stopping";
     },
     deliver: async (m) => {
       log.push(`deliver:${m}`);
@@ -74,9 +77,9 @@ describe("interruptSubagent (core)", () => {
     const { deps, log } = fakeDeps([activity("active"), activity("active"), activity("waiting")]);
     const out = await interruptSubagent({ name: "w", inbox: true }, undefined, deps);
     assert.equal(out.status, "interrupted");
-    assert.equal(out.escapeSent, true);
+    assert.equal(out.stopTaken, true);
     assert.equal(out.messageDelivered, false);
-    assert.deepEqual(log, ["read:active", "escape", "read:active", "read:waiting"]);
+    assert.deepEqual(log, ["read:active", "stop", "read:active", "read:waiting"]);
     assert.match(out.text, /confirmed stopped/);
     assert.match(out.text, /parked/);
     assert.match(out.text, /subagent_message/);
@@ -88,22 +91,22 @@ describe("interruptSubagent (core)", () => {
     const out = await interruptSubagent({ name: "w", inbox: true }, "  do X instead  ", deps);
     assert.equal(out.status, "interrupted");
     assert.equal(out.messageDelivered, true);
-    assert.deepEqual(log, ["read:active", "escape", "read:active", "read:active", "read:waiting", "deliver:do X instead"]);
+    assert.deepEqual(log, ["read:active", "stop", "read:active", "read:active", "read:waiting", "deliver:do X instead"]);
     assert.match(out.text, /Wait for its next result/);
   });
 
-  it("reports failure, sends nothing more, and does not re-press Escape when the stop is not confirmed in time", async () => {
+  it("reports failure, sends nothing more, and does not ask again when the stop is not confirmed in time", async () => {
     const { deps, log } = fakeDeps([activity("active")]);
     const out = await interruptSubagent({ name: "w", inbox: true }, "new plan", deps);
     assert.equal(out.status, "not-confirmed");
     assert.equal(out.messageDelivered, false);
-    assert.equal(log.filter((e) => e === "escape").length, 1);
+    assert.equal(log.filter((e) => e === "stop").length, 1);
     assert.equal(log.some((e) => e.startsWith("deliver")), false);
     assert.match(out.text, /NOT confirmed/);
     assert.match(out.text, /message was not sent/);
   });
 
-  it("idle without a message: no Escape, nothing sent", async () => {
+  it("idle without a message: no stop request, nothing sent", async () => {
     const { deps, log } = fakeDeps([activity("waiting")]);
     const out = await interruptSubagent({ name: "w", inbox: true }, undefined, deps);
     assert.equal(out.status, "idle");
@@ -111,11 +114,11 @@ describe("interruptSubagent (core)", () => {
     assert.match(out.text, /nothing to interrupt/);
   });
 
-  it("idle with a message: no Escape, message delivered as a normal steer, and says so", async () => {
+  it("idle with a message: no stop request, message delivered as a normal steer, and says so", async () => {
     const { deps, log } = fakeDeps([activity("waiting")]);
     const out = await interruptSubagent({ name: "w", inbox: true }, "next step", deps);
     assert.equal(out.status, "idle");
-    assert.equal(out.escapeSent, false);
+    assert.equal(out.stopTaken, false);
     assert.equal(out.messageDelivered, true);
     assert.deepEqual(log, ["read:waiting", "deliver:next step"]);
     assert.match(out.text, /still sent, the same as with subagent_message: accepted/);
@@ -159,25 +162,26 @@ describe("interruptSubagent (core)", () => {
     assert.deepEqual(log, ["read:missing"]);
   });
 
-  it("reports a Rex failure to send Escape and sends nothing", async () => {
+  it("reports a failed stop request and sends nothing", async () => {
     const { deps, log } = fakeDeps([activity("active")], {
-      sendEscape: async () => {
-        throw new Error("no such block");
+      requestStop: async () => {
+        throw new Error("no such inbox");
       },
     });
     const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
     assert.equal(out.status, "error");
-    assert.equal(out.escapeSent, false);
+    assert.equal(out.stopTaken, false);
     assert.equal(log.some((e) => e.startsWith("deliver")), false);
-    assert.match(out.text, /no such block/);
+    assert.match(out.text, /no such inbox/);
   });
 
   it("does not send the message if the subagent asked a question as it stopped", async () => {
     let asking = false;
     const { deps, log } = fakeDeps([activity("active"), activity("waiting")], {
       isAsking: () => asking,
-      sendEscape: async () => {
+      requestStop: async () => {
         asking = true;
+        return "stopping";
       },
     });
     const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
@@ -185,10 +189,208 @@ describe("interruptSubagent (core)", () => {
     assert.equal(log.some((e) => e.startsWith("deliver")), false);
   });
 
+  for (const [answer, status, text] of [
+    ["conversation", "other-conversation", /different conversation.*Nothing was stopped/],
+    ["later", "not-taken", /next one has begun\. Nothing was stopped/],
+    ["unanswered", "not-taken", /withdrawn.*Nothing was stopped/],
+    ["expired", "not-taken", /withdrawn.*Nothing was stopped/],
+    ["identity", "not-taken", /not the run it was meant for.*Nothing was stopped/],
+    ["closed", "finished", /exiting\. Nothing was stopped/],
+  ] as const) {
+    it(`the worker answers "${answer}": nothing is confirmed and the message is not sent`, async () => {
+      const { deps, log } = fakeDeps([activity("active"), activity("waiting")], { requestStop: async () => answer });
+      const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
+      assert.equal(out.status, status);
+      assert.equal(out.stopTaken, false);
+      assert.match(out.text, text);
+      assert.match(out.text, /message was not sent/);
+      assert.deepEqual(log, ["read:active"]);
+    });
+  }
+
+  it("stopped by itself meanwhile: the message goes as a normal one, unless it now asks a question", async () => {
+    let asking = false;
+    const { deps, log } = fakeDeps([activity("active")], { isAsking: () => asking, requestStop: async () => "idle" });
+    assert.equal((await interruptSubagent({ name: "w", inbox: true }, "x", deps)).status, "idle");
+    assert.deepEqual(log, ["read:active", "deliver:x"]);
+    deps.requestStop = async () => { asking = true; return "idle"; };
+    assert.equal((await interruptSubagent({ name: "w", inbox: true }, "y", deps)).status, "asking");
+    assert.equal(log.includes("deliver:y"), false);
+  });
+
   it("says nested children keep running when the agent can spawn", async () => {
     const { deps } = fakeDeps([activity("active"), activity("waiting")]);
     const out = await interruptSubagent({ name: "w", inbox: true, canSpawn: true }, undefined, deps);
     assert.match(out.text, /were not stopped/);
+  });
+});
+
+describe("stop requests (parent and worker)", () => {
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const to = { run: "r1", parent: "p1", session: "/s/worker.jsonl" };
+  let dir = "";
+  let workers: InboxWorker[] = [];
+  /** What the worker's pi would say. */
+  let pi: { idle: boolean; file: string; aborts: number; signal: AbortSignal | undefined };
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "stop-test-"));
+    workers = [];
+    pi = { idle: true, file: to.session, aborts: 0, signal: undefined };
+  });
+  afterEach(() => {
+    for (const w of workers) w.shutdown("reload");
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function serve(reason = "startup") {
+    const worker = new InboxWorker({ sendMessage() {} } as any, dir, { ...to, task: null, workspace: null },
+      { question: () => undefined, accepted() {}, rejected() {} });
+    workers.push(worker);
+    worker.start({
+      isIdle: () => pi.idle, abort: () => { pi.aborts++; }, get signal() { return pi.signal; }, ui: { setStatus() {} },
+      sessionManager: { getSessionFile: () => pi.file, getEntries: () => [] },
+    } as any, reason);
+    return worker;
+  }
+  async function begin(worker: InboxWorker) {
+    pi.idle = false;
+    worker.runStarted();
+    await pause(5);
+  }
+  function settle(worker: InboxWorker) {
+    worker.runEnded(false);
+    pi.idle = true;
+    worker.settled(false);
+  }
+  const stop = (seenAt = Date.now(), opts = {}, over = {}) => requestStop(dir, { ...to, ...over }, seenAt, { answerMs: 3000, ...opts });
+  /** A request the way a parent that died while waiting leaves it. */
+  const orphan = (fields: object) =>
+    writeFileSync(join(dir, "stop-orphan.new"), JSON.stringify({ ...to, seenAt: Date.now(), expiresAt: Date.now() + 5000, ...fields }));
+
+  it("stops the turn in progress, once, and leaves nothing behind", async () => {
+    await begin(serve());
+    assert.equal(await stop(), "stopping");
+    await pause(1100);
+    assert.equal(pi.aborts, 1);
+    assert.deepEqual(readdirSync(dir), ["hello.json"]);
+  });
+
+  it("refuses once the pane shows another conversation, also when it was switched after the request", async () => {
+    await begin(serve());
+    pi.file = "/s/the-users-own.jsonl";
+    assert.equal(await stop(), "conversation");
+    pi.file = to.session;
+    const pending = stop();
+    pi.file = "/s/the-users-own.jsonl"; // before the worker has looked
+    assert.equal(await pending, "conversation");
+    assert.equal(pi.aborts, 0);
+  });
+
+  it("a request left over from before a switch does not stop the other conversation", async () => {
+    const own = serve();
+    await begin(own);
+    own.shutdown("new");
+    const pending = stop();
+    await pause(20);
+    pi.file = "/s/the-users-own.jsonl";
+    await begin(serve("new"));
+    assert.equal(await pending, "conversation");
+    assert.equal(pi.aborts, 0);
+  });
+
+  it("does not stop a later turn of the same conversation, running or about to start", async () => {
+    const worker = serve();
+    await begin(worker);
+    const seenAt = Date.now();
+    settle(worker);
+    pi.idle = false; // preparing the next run; agent_start has not fired
+    assert.equal(await stop(seenAt), "later");
+    await pause(5);
+    await begin(worker);
+    assert.equal(await stop(seenAt), "later");
+    assert.equal(pi.aborts, 0);
+    assert.equal(await stop(), "stopping", "an interrupt called now is meant for it");
+  });
+
+  it("a retry belongs to the turn it repeats", async () => {
+    const worker = serve();
+    await begin(worker);
+    const seenAt = Date.now();
+    worker.runEnded(false);
+    await pause(5);
+    await begin(worker);
+    assert.equal(await stop(seenAt), "stopping");
+  });
+
+  it("a turn that is already stopping can be asked again", async () => {
+    const worker = serve();
+    await begin(worker);
+    pi.signal = AbortSignal.abort();
+    worker.runEnded(true);
+    assert.equal(await stop(), "stopping");
+  });
+
+  it("nothing running", async () => {
+    settle(serve());
+    assert.equal(await stop(), "idle");
+    assert.equal(pi.aborts, 0);
+  });
+
+  it("a request that got no answer in time is withdrawn, and one whose parent died expires", async () => {
+    assert.equal(await stop(Date.now(), { answerMs: 50 }), "unanswered");
+    assert.deepEqual(readdirSync(dir), []);
+    const worker = serve();
+    await begin(worker);
+    orphan({ expiresAt: Date.now() - 1 });
+    await pause(1100);
+    assert.equal(pi.aborts, 0);
+    assert.ok(existsSync(join(dir, "stop-orphan.expired")));
+  });
+
+  it("is withdrawn when the call is aborted, or the worker is exiting", async () => {
+    assert.equal(await stop(Date.now(), { signal: AbortSignal.abort() }), "unanswered");
+    const pending = stop();
+    closeInbox(dir);
+    assert.equal(await pending, "closed");
+    assert.equal(await stop(), "closed");
+    assert.deepEqual(readdirSync(dir), ["closed"]);
+  });
+
+  it("refuses requests for another run, parent or session, and unreadable ones", async () => {
+    await begin(serve());
+    for (const over of [{ run: "r0" }, { parent: "p0" }, { session: "/s/other.jsonl" }]) assert.equal(await stop(Date.now(), {}, over), "identity");
+    writeFileSync(join(dir, "stop-torn.new"), "{");
+    orphan({ seenAt: undefined });
+    await pause(1100);
+    assert.ok(existsSync(join(dir, "stop-torn.identity")) && existsSync(join(dir, "stop-orphan.identity")));
+    assert.equal(pi.aborts, 0);
+  });
+
+  it("the tool uses it: a switched pane is refused and no key is sent", async (t) => {
+    const calls: string[][] = [];
+    t.after((await import("../pi-extension/subagents/rex.ts")).__setRexRunner(async (args) => {
+      calls.push(args);
+      return { code: 0, stdout: "", stderr: "" };
+    }));
+    t.after(() => testApi.runningSubagents.clear());
+    mkdirSync(join(dir, "p1"));
+    await begin(serve());
+    testApi.runningSubagents.set("r1", {
+      id: "r1", name: "w", task: "", blockId: "block:1", startTime: 0, sessionFile: to.session, inbox: dir, registryDir: join(dir, "p1"),
+      interactive: false, statusState: createStatusState({ source: "pi", startTimeMs: 0 }),
+    });
+    const interrupt = (phases: ActivityReadResult[]) =>
+      testApi.handleSubagentInterrupt({ name: "w" }, { deps: { readActivity: () => (phases.length > 1 ? phases.shift()! : phases[0]), isAsking: () => false } });
+    pi.file = "/s/the-users-own.jsonl";
+    const refused = await interrupt([activity("active")]);
+    assert.equal(refused.details.status, "other-conversation");
+    assert.ok(refused.details.error);
+    assert.equal(pi.aborts, 0);
+    pi.file = to.session;
+    assert.equal((await interrupt([activity("active"), activity("waiting")])).details.status, "interrupted");
+    assert.equal(pi.aborts, 1);
+    assert.deepEqual(calls, []);
   });
 });
 
@@ -260,7 +462,7 @@ describe("handleSubagentInterrupt (name resolution, own session only)", () => {
     assert.deepEqual(log, []);
   });
 
-  it("waiting on a question (asking marker) is refused without Escape", async () => {
+  it("waiting on a question (asking marker) is refused without a stop request", async () => {
     const r1 = makeRunning();
     running.set("a1", r1);
     writeFileSync(askingMarkerPath(r1.sessionFile), "1");
@@ -268,7 +470,7 @@ describe("handleSubagentInterrupt (name resolution, own session only)", () => {
     delete (deps as any).isAsking; // use the real marker check
     const r = await testApi.handleSubagentInterrupt({ name: "worker", message: "x" }, { deps });
     assert.equal(r.details.status, "asking");
-    assert.equal(r.details.escapeSent, false);
+    assert.equal(r.details.stopTaken, false);
     assert.deepEqual(log, []);
   });
 
@@ -279,12 +481,12 @@ describe("handleSubagentInterrupt (name resolution, own session only)", () => {
     assert.equal(r.details.status, "interrupted");
     assert.equal(r.details.messageDelivered, true);
     assert.equal(r.details.error, undefined);
-    assert.deepEqual(log, ["read:active", "escape", "read:waiting", "deliver:go on"]);
+    assert.deepEqual(log, ["read:active", "stop", "read:waiting", "deliver:go on"]);
     assert.ok(running.has("a1"), "interrupted subagent stays in the running set");
     assert.equal(failed.has("worker"), false);
   });
 
-  it("the default deliver path uses the inbox; only Escape goes to the pane", async (t) => {
+  it("the default deliver path uses the inbox; nothing goes to the pane", async (t) => {
     const calls: string[][] = [];
     t.after((await import("../pi-extension/subagents/rex.ts")).__setRexRunner(async (args) => {
       calls.push(args);
@@ -295,15 +497,14 @@ describe("handleSubagentInterrupt (name resolution, own session only)", () => {
     running.set("a1", makeRunning(live.fields));
     const { deps } = fakeDeps([activity("active"), activity("waiting")]);
     delete (deps as any).deliver;
-    delete (deps as any).sendEscape;
     const r = await testApi.handleSubagentInterrupt({ name: "worker", message: "new plan" }, { deps });
     assert.equal(r.details.status, "interrupted");
     assert.equal(r.details.messageDelivered, true);
     assert.deepEqual(live.texts, ["new plan"]);
-    assert.deepEqual(calls.map((a) => [a[0], a.at(-1)]), [["send-key", "escape"]]);
+    assert.deepEqual(calls, []);
   });
 
-  it("an older worker gets no Escape: its pane may show another conversation", async () => {
+  it("an older worker gets no stop request: its pane may show another conversation", async () => {
     running.set("a1", makeRunning({ ...legacyWorker("a1", dir, "active"), inbox: undefined }));
     for (const message of [undefined, "new plan"]) {
       const { deps, log } = fakeDeps([activity("active"), activity("waiting")]);

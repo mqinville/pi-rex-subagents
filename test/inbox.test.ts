@@ -1123,14 +1123,14 @@ describe("the parent's side", () => {
     let release = () => {};
     const first = parentApi.inOrder(run, () => new Promise<void>((r) => { release = r; }));
     const abort = new AbortController();
-    let escapes = 0;
-    const interrupt = parentApi.handleSubagentInterrupt({ name: "w" }, { signal: abort.signal, deps: { sendEscape: async () => { escapes++; } } });
+    let stops = 0;
+    const interrupt = parentApi.handleSubagentInterrupt({ name: "w" }, { signal: abort.signal, deps: { requestStop: async () => { stops++; return "stopping"; } } });
     await pause(1);
     abort.abort();
     release();
     await first;
     assert.match((await interrupt).details.error, /Nothing was sent/);
-    assert.equal(escapes, 0);
+    assert.equal(stops, 0);
   });
 
   it("keeps the inbox of a process that still runs, although its run was given up", (t) => {
@@ -1178,8 +1178,9 @@ describe("the parent's side", () => {
     let phase = "active";
     const interrupt = parentApi.handleSubagentInterrupt({ name: "w", message: "new plan" }, { deps: {
       readActivity: () => ({ ok: true, activity: { phase } }), isAsking: () => false,
-      sendEscape: async () => {
+      requestStop: async () => {
         setTimeout(() => { worker.runEnded(); s.idle = true; worker.settled(true); phase = "waiting"; }, 50);
+        return "stopping";
       },
     } });
     const message = parentApi.steerSubagent(run, "meanwhile");

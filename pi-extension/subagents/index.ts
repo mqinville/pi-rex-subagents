@@ -30,7 +30,6 @@ import {
   getView,
   isRexAvailable,
   placedBlockIds,
-  sendKey,
   pruneOwnedBlocks,
   readScreen,
   rexSetupHint,
@@ -90,7 +89,7 @@ import {
   type Unread,
   type WorkerProbe,
 } from "./inbox.ts";
-import { interruptSubagent, type InterruptDeps } from "./interrupt.ts";
+import { interruptSubagent, requestStop, type InterruptDeps } from "./interrupt.ts";
 
 import {
   countSessionEntryLines,
@@ -1905,9 +1904,9 @@ async function handleSubagentInterrupt(
         ? readSubagentActivityFile(running.activityFile, running.id)
         : { ok: false, reason: "missing" },
     isAsking: () => subagentIsAsking(running),
-    sendEscape: async () => {
-      if (opts.signal?.aborted || runningSubagents.get(running.id) !== running) throw new Error("the call was aborted, or the run is over");
-      await sendKey(running.blockId, "escape");
+    requestStop: (seenAt) => {
+      const parent = running.registryDir ? basename(running.registryDir) : "";
+      return requestStop(running.inbox!, { run: running.id, parent, session: running.sessionFile }, seenAt, { signal: opts.signal });
     },
     deliver: async (message) => {
       const sent = await steerNow(running, message.trim(), { signal: opts.signal });
@@ -1931,14 +1930,14 @@ async function handleSubagentInterrupt(
   observeRunningSubagent(running);
   updateWidget();
 
-  const failed = ["not-confirmed", "unsupported", "unknown-state", "error"].includes(outcome.status);
+  const failed = ["not-confirmed", "other-conversation", "not-taken", "unsupported", "unknown-state", "error"].includes(outcome.status);
   return {
     content: [{ type: "text" as const, text: outcome.text }],
     details: {
       id: running.id,
       name: running.name,
       status: outcome.status,
-      escapeSent: outcome.escapeSent,
+      stopTaken: outcome.stopTaken,
       messageDelivered: outcome.messageDelivered,
       ...(delivery ? { delivery: delivery.state, messageId: delivery.id } : {}),
       ...(failed ? { error: outcome.text } : {}),
@@ -4371,7 +4370,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       label: "Interrupt Subagent",
       description:
         "Cancel the current turn of one of your running subagents by name, including a stuck tool call (for example a hung `bash` command), " +
-        "while keeping its session and pane. This is what a user pressing Escape in its pane does. " +
+        "while keeping its session and pane. This has the effect of a user pressing Escape in its pane, but only on the subagent's own conversation. " +
         "Use it only when a subagent is stuck or working on the wrong thing; a plain subagent_message waits until its current tool call ends. " +
         "Optional `message`: new instructions, delivered only after the stop is confirmed. Without it the subagent stays parked and subagent_message continues it later. " +
         "The result says whether the stop was confirmed; if it was not, nothing else was sent. " +
