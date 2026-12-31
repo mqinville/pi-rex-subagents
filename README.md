@@ -144,8 +144,12 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 subagent_message({ name: "scout", message: "Also check the auth middleware" });
 ```
 
-- **Running.** The message is pasted into the live pane as one bracketed paste, newlines included, then submitted. It arrives as a single message, and the eventual completion still comes back as a steer message.
+- **Running.** The message goes to a private inbox of that exact run, not through the terminal, and the result says what became of it: **accepted** by the process it was meant for (it reads it at its next turn boundary), **queued** while it is still starting, **not delivered** with the reason, or **uncertain**. Accepted is not done: the completion still comes back as a steer message. It arrives as plain text, so a leading `/` or `!` runs nothing, and what you have typed in the pane stays there, unsent. If a run ends without reading a message, the parent is told.
+- **Never sent twice.** Nothing is resent automatically or typed as a fallback. If the parent repeats a message that is still unread, or whose outcome it never learned (an aborted call, a crash), it is recognized as the same one.
+- **Started by an older version, or `cli: claude`.** The message is pasted into the pane as before, only while its program is known to be running, and reported as **typed, not confirmed**.
 - **Finished.** The session is resumed with the message as the follow-up task, like a fresh spawn: fire-and-forget, always autonomous, with the result steered back later. A failed sub-agent's old pane is replaced.
+
+States, guarantees, limits, recovery and measurements: [docs/messaging.md](docs/messaging.md).
 
 Every spawn records name → session file in `artifacts/<sessionId>/subagent-registry.json`, so names stay addressable across pi restarts. **Resume replays the original sandbox** from `<session>.loadout.json`: tool allowlist, backing extensions, `childExtensions`, model, thinking level, system prompt, spawn whitelist and cwd.
 
@@ -160,9 +164,9 @@ subagent_interrupt({ name: "researcher", message: "Skip /tmp; search only the re
 
 - **How.** It presses Escape once in the sub-agent's pane, as you would. pi aborts the turn and the running tool call (its process is killed). The session and pane stay. An auto-exit sub-agent does not exit and nothing is reported to the parent: it parks as `waiting`.
 - **Confirmed, never assumed.** It reports success only after the sub-agent's activity file shows the turn stopped. If that doesn't happen within 8 seconds it reports failure, sends nothing else, and doesn't press Escape again.
-- **`message`** is delivered only after the stop is confirmed, through the same paste as `subagent_message`. Without it the sub-agent stays parked until a `subagent_message`.
-- **Queued messages aren't lost.** On abort, pi moves any `subagent_message` texts the sub-agent hadn't picked up yet back into its input box. Every steer starts with a blank line, so the next message is sent together with them, after them, as separate paragraphs.
-- **Nothing to interrupt.** An idle sub-agent gets no Escape; a given `message` is still delivered as a normal steer, and the result says so. A sub-agent waiting on `ask_question` is refused (answer it instead), and so is a finished one (`subagent_message` resumes it).
+- **`message`** is sent only after the stop is confirmed, the same way as `subagent_message`. Without it the sub-agent stays parked until a `subagent_message`. Other messages to it wait until the interrupt is done.
+- **Unread messages aren't lost.** Messages the sub-agent had accepted but not read wait with it, and go ahead of the next one, in the same turn. (Without an inbox, pi moves them back into its input box and they are submitted with the next message.)
+- **Nothing to interrupt.** An idle sub-agent gets no Escape; a given `message` is still sent as a normal one, and the result says so. A sub-agent waiting on `ask_question` is refused (answer it instead), and so is a finished one (`subagent_message` resumes it).
 - **Limits.** Only your own running sub-agents, by name. Sub-agents it spawned itself keep running. Claude Code sub-agents (`cli: claude`) are refused, since the stop can't be confirmed for them. It is never called automatically.
 
 ### Checking on a sub-agent
@@ -222,7 +226,7 @@ ask_question({
 The parent gets a `subagent_question` message with the question and the suggestions, then:
 
 1. If the user's instructions, the conversation or the code already settle it, or it's something the parent should handle (a missing tool, say), it answers with `subagent_message({ name, message })` without interrupting you.
-2. Otherwise it calls `ask_user_question` with `subagent: "<name>"`, reusing, improving or replacing the suggestions. The picker opens in **your main pane** (never in the sub-agent's), and your answer is steered into the sub-agent word for word by the extension. The parent is told it was already delivered.
+2. Otherwise it calls `ask_user_question` with `subagent: "<name>"`, reusing, improving or replacing the suggestions. The picker opens in **your main pane** (never in the sub-agent's), and your answer is sent to the sub-agent word for word by the extension. The parent is told it was already delivered. An answer only counts for the question it was given to: if that one was answered in the pane meanwhile, it is refused.
 
 While the question is unanswered, the sub-agent reports its own [program status](https://www.superlogical.com/rex/docs/build/program-status) record (`id=pi-subagent.question`, `state=blocked`, `kind=question`, with the question's first line as the message), so Rex shows the pane as needing attention. The record clears as soon as an answer arrives by any route. pi's own working/done/error status (its root record) is untouched. The sub-agent also keeps a `<session>.asking` marker until it is answered; the parent watches it to notice an answer typed in the sub-agent's pane.
 
@@ -391,7 +395,8 @@ If another package also registers a `subagent` tool (for example `npm:pi-subagen
 npm install
 npm test                  # unit tests (Rex mocked)
 npm run typecheck
-node --test --test-concurrency=1 test/integration/director*.test.ts  # real Pi/Rex, scripted local provider
+node --test --test-concurrency=1 test/integration/{director*,messaging}.test.ts  # real Pi/Rex, scripted local provider
+node test/bench/communication.ts  # message, resume and startup latency, memory, losses
 npm run test:integration  # real Rex, scratch sessions; the lifecycle tests make cheap LLM calls
 ```
 

@@ -101,6 +101,20 @@ try {
     Object.assign(out.longConversation as object, { warmToRequest: summary(warm), resumeToRequest: summary(cold) });
   }
 
+  // Resuming with everything the bundled worker loads.
+  if (wants("full")) {
+    await lab.spawn("full", "lab-full", "FULL-FIRST");
+    await lab.waitResult("full");
+    const resume: number[] = [];
+    for (let i = 0; i < samples; i++) {
+      const t = Date.now();
+      await lab.message("full", `FULL-${i}.`);
+      resume.push((await lab.until(() => lab.provider.seen(`FULL-${i}.`)[0], "resumed request")).at - t);
+      await lab.waitResult("full", i + 2);
+    }
+    out.fullProfileResumeToRequest = summary(resume);
+  }
+
   if (wants("idle")) {
     await lab.spawn("idle", "lab-stay", "IDLE-FIRST");
     await lab.waitPhase("idle", "waiting");

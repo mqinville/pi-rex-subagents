@@ -11,7 +11,8 @@
 import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { cleanupTestEnv, createTestEnv, rex, sleep, type TestEnv } from "../harness.ts";
 import { textOf } from "./scripted-provider.ts";
@@ -94,6 +95,8 @@ const AGENTS = {
   "lab-auto": ["tools: read, bash", "auto-exit: true"],
   /** Stays open after each turn: a live, idle worker. */
   "lab-stay": ["tools: read, bash"],
+  /** The loadout of the bundled `worker`: spawning tools and pi-web-access, if installed. */
+  "lab-full": ["tools: read, write, edit, bash, web_search, fetch_content", "subagent_agents: lab-stay", "auto-exit: true"],
   /** May spawn workers of its own. */
   "lab-lead": ["tools: read, bash", "subagent_agents: lab-stay", "auto-exit: true"],
 };
@@ -118,6 +121,8 @@ export class CommsLab {
     this.env.dir = realpathSync(this.env.dir);
     this.agentDir = join(this.env.dir, "agent-dir");
     mkdirSync(join(this.agentDir, "sessions"), { recursive: true });
+    const npm = join(homedir(), ".pi", "agent", "npm");
+    if (existsSync(npm)) symlinkSync(npm, join(this.agentDir, "npm")); // for lab-full; only read
     const baseUrl = await this.provider.start();
     writeFileSync(join(this.agentDir, "models.json"), JSON.stringify({
       providers: { scripted: { baseUrl, api: "openai-completions", apiKey: "unused", models: [{ id: "worker" }] } },

@@ -1,0 +1,121 @@
+# Messages to running subagents
+
+How `subagent_message`, `subagent_interrupt` and picker answers reach a running subagent, what the reported states mean, and why finished subagents are resumed rather than kept warm.
+
+## In short
+
+- A message goes to a private inbox of **one run**. The process of that run checks that it is meant for it and accepts or refuses it. Nothing is typed into its pane, so your unsent text there stays unsent, and a message starting with `/` or `!` is text, not a command.
+- **Accepted** means that exact process has the message and gives it to pi at its next turn boundary. **Read** means it is in the subagent's conversation. Neither means it was acted on, finished or verified.
+- A message is written once and never sent again by the extension. If it can't be delivered you are told; if that can't be established, you are told that instead.
+
+```
+ parent pi                     subagent-inbox/<run id>/            worker pi (inbox-worker.ts)
+ ─────────                     ───────────────────────             ───────────────────────────
+ subagent_message ── write ──▶ 000001-<id>.new
+                                    │ rename, by whoever is first
+                                    ├─ worker: identity matches ─▶ .accepted ──▶ held until pi can take it
+                                    ├─ worker: not for me ───────▶ .refused-<why>        │
+                                    └─ parent: no answer ────────▶ .withdrawn            │ turn_end, before settling,
+                                                                                         │ or a new turn when idle
+ reads files; worker process        .read ◀── seen in transcript ◀── transcript entry ◀──┘
+ and transcript if in doubt                                          { id, text }
+```
+
+## States
+
+| Reported | Meaning | Repeat it? |
+| --- | --- | --- |
+| `accepted` | The intended process has it and reads it at its next turn boundary | No |
+| `read` | It is in the conversation | No |
+| `queued` | The subagent is still starting. Saved for this run only; accepted or refused once it is up | No |
+| failed (`NOT delivered`) | It was refused or withdrawn and will not be read. The reason is given | Yes, if still wanted |
+| `UNCERTAIN` | None of the above can be established, for example after a crash in the middle of writing the transcript | Look first |
+| `typed` | A subagent without an inbox. Its program was running and the text was typed into its pane; nothing more is known | Look first |
+
+If a run ends with messages it never read, you get a note naming them, followed by the run's result. `subagent_status` shows messages that are waiting.
+
+**The same text again** while the first is unread, or when the first call was cut off before you learned its outcome (abort, crash, restart), is recognized as the same message and not sent twice, even if the run has ended since. Once you were told the outcome, the same text is a new instruction.
+
+**Stopping.** After an interrupt or Escape, messages that were accepted but not read wait with the subagent, also across a `/reload` in its pane. The next message lets it continue; they go first, in the same turn. An interrupt and the messages around it are handled one at a time.
+
+## What is guaranteed, and what is not
+
+Holds under the tested failures (frozen or killed worker, parent killed or reloaded mid-call, `/reload` in the worker, replaced run):
+
+- A message enters the conversation **at most once**. Instruction and receipt are the same transcript entry, so no crash can separate them.
+- "NOT delivered" is only said once the message was refused, taken back, or its process is gone and its transcript lacks it.
+- A worker cannot exit over a message it accepted without giving it back: the last look at the inbox and the decision to exit happen without anything in between.
+- A run only accepts messages with its own run id, parent session, conversation, task and workspace. A new run (resume, correction) has a new id and inbox. `/new`, `/resume` or `/fork` in the pane makes it refuse.
+- For an isolated worker, the parent also checks that it still owns the checkout, and the worker that its directory was not replaced.
+
+Does not hold:
+
+- **No exactly-once execution.** Reading happens at most once; what the model does with it, and whether a killed turn had side effects, is not tracked.
+- **No protection from power loss.** pi does not flush its transcript to disk, and neither does this.
+- **A repeated text from a nested tool call** (a tool calling `subagent_message`) can be taken for the earlier one, once, after a restart, because pi doesn't keep such results. You are told it was not sent.
+- If pi takes over a minute to start a turn it was asked for while looking idle, the message is reported as uncertain, although it may still be read.
+- Records of ended runs are kept for at most 24 hours. A cut-off call repeated later than that is sent again.
+- The inbox is private to your user, not to a process. Any program running as you, such as a worker with a shell, can write there, as it can to transcripts.
+
+## Older subagents and Claude Code
+
+Whether a run has an inbox is recorded when it is launched; it is never guessed from a missing reply. Runs started before this version, and `cli: claude`, are typed to, only while their launch process is alive and (for pi) their activity file says they are reading input. Otherwise nothing is sent. A message that was put in an inbox is never typed.
+
+## When something looks wrong
+
+1. `subagent_status` with the name shows waiting messages; the pane shows `✉ n from parent`.
+2. "Did not accept it in time": the process is suspended or blocked. The message was taken back, so repeating it is safe. Look at the pane.
+3. "Uncertain": search the session file for the text. If it is there as `pi-subagent.message`, it was read.
+4. The files are in `<sessions>/artifacts/<parent session id>/subagent-inbox/<run id>/`. They can be deleted when that run is over; the only loss is recognizing repeated messages.
+
+## Measurements
+
+`node test/bench/communication.ts` from a Rex terminal; MacBook with M3 Pro and 18 GB, macOS 26.6, Node 26, Rex 1.0.1, pi 1.11.0. Real pi processes and Rex panes, a local scripted provider that answers at once, so **no model time is included**. `LAB_EXTENSION` runs the same script against another checkout; "before" is d66583d.
+
+@@TABLE@@
+
+Delivery was the reason for the change; speed was not. Limits: one machine, small samples, other programs running, memory as resident size of the process tree.
+
+## Why there are no warm workers
+
+The alternative is to keep a finished worker's process for its next assignment instead of exiting and resuming.
+
+| | Exit and resume | Warm process |
+| --- | --- | --- |
+@@WARM@@
+| Prompt sent to the model | identical prefix (checked), so provider caching works the same | the same |
+| Integration and cleanup of its worktree | allowed: the process is gone | must stay blocked, or the process must be retired first |
+| Permissions, profile, workspace | checked again at every launch, in the launch script too | need a second path that revalidates inside a running process |
+| Run identity | one process, one run | rebinding a live process to a new run, activity file, exit code and inbox |
+| Concurrency slot | released on exit | held while idle, or work starts outside the scheduler |
+
+In this machine's own history, completed resumed runs took a median of 219 s (n = 25). Saving well under a second of that does not justify holding memory per idle worker and weakening "one run, one process", which the scheduler, usage totals, cleanup and this inbox rely on. **Not implemented.** An agent without `auto-exit` already stays open and takes messages at the warm latency above, visibly holding its slot. Reconsider if follow-ups become much shorter than the startup time, or startup much slower.
+
+## Maintenance and audit handoff (#4–#8)
+
+**Modules.** `inbox.ts`: files, states, the parent's side; no pi or Rex. `inbox-worker.ts`: accepting, holding and handing to pi. `subagent-done.ts`: exit decision, questions. `index.ts`: `steerNow` (checks and transport), `inOrder`, `typeIntoPane`, `finishInbox`, `pruneInboxes`, `lostOutcome`, launch and resume (`openInbox`), `reattachSubagents`. `interrupt.ts`: Escape and its confirmation. `state.ts`, `session.ts`: running state, registry, loadouts. `director/`: `mode` (tools), `tasks` (board), `scheduler` (queue, permits), `delivery` (result receipts), `usage`, `workspaces`, `worktree`, `evidence`, `integration`; see [worker-worktrees.md](worker-worktrees.md).
+
+**Invariants.**
+
+1. The director has no write tools; only slash commands integrate, clean up or change limits (#4, #7).
+2. Only a verified, and if isolated integrated, prerequisite unblocks a task. A result belongs to the attempt with its run id (#5).
+3. A launch consumes its ticket and permit once and is never replayed. A slot is held until the process is gone (#6).
+4. A message never launches, resumes or authorizes anything, takes no slot and does not touch the board. Resuming passes admission as before (#6, #8).
+5. An isolated conversation runs only in its own workspace, checked at launch, resume and messaging (#7, #8).
+6. The rename away from `.new` has one winner. Only the worker accepts; only the parent withdraws (#8).
+7. The transcript entry is the only receipt for reading. `.read` is a shortcut for it (#8).
+8. Accepted messages stay out of pi's own queue: Escape drops or moves what is in it (#8).
+9. Nothing may be awaited between `inbox.settled()` and `inbox.close()` in `subagent-done.ts` (#8).
+10. No fallback from the inbox to the terminal (#8).
+
+**What survives.** Parent reload or restart: running state with the inbox flag, inbox files, registry, board, receipts. In memory only: `runningSubagents`, reported ids (rebuilt from the parent's transcript), send order. Worker `/reload`: accepted files, the open question (`<session>.asking`), the stop (from the transcript). Worker exit: the transcript.
+
+**Assumptions about pi 1.11** to recheck on updates: `turn_end` and `agent_before_settle` persist returned entries before the next request; `isIdle()` is false during runs and compaction; runs asked for during `agent_settled` start after all handlers; transcript writes are synchronous.
+
+**Tests.** `test/inbox.test.ts` (protocol, injected failures), `test/integration/messaging.test.ts` (real workers, free), `test/integration/director*.test.ts` (scheduler and worktrees with live messages, free).
+
+**Not tested.** Power loss, full disks, sleep and wake during a call, network file systems, two parents on one session, other pi versions, Claude Code panes, very long sessions with real models, a really killed launch script (Rex closes its pane; only simulated).
+
+**Worth stressing.** Many workers messaged at once under load; random SIGKILL of parent and worker around accept, turn end and exit, checking each id in the transcript; `/reload` in both panes at the same moment; an extension with a slow `agent_settled` handler; interrupts racing normal completion.
+
+**Look closely at.** Liveness for director slots still judges the launch script (`launchProcessAlive`), not pi. Ordinary results are still delivered at best effort if the parent crashes. `messageReported` depends on the shape of tool results in pi's transcript. `transcriptMessages` reads the whole session file. The Escape key is still sent through Rex.

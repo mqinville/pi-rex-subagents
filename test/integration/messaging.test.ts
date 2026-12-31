@@ -321,6 +321,37 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     assert.match((await lab.message("veteran", "TO-A-DEAD-PANE")).text, /Nothing was sent|resumed/);
   });
 
+  it("workers killed at random moments: what the parent is told always matches the transcript", async (t) => {
+    const outcomes: Record<string, number> = {};
+    for (let round = 0; round < 6; round++) {
+      const names = Array.from({ length: 4 }, (_, i) => `chaos${round}x${i}`);
+      for (const name of names) {
+        // Short tools, so turn boundaries come about every 100 ms; the last reply lets the worker exit.
+        lab.provider.script(`CHAOS-${name}.`, (_r, turn) => (turn < 8 ? { bash: "sleep .05" } : { text: "done" }));
+        await lab.spawn(name, "lab-auto", `CHAOS-${name}.`);
+      }
+      await Promise.all(names.map(async (name) => {
+        await lab.until(() => lab.activity(name)?.phase === "active", `${name} to work`);
+        const { sessionFile } = lab.running(name);
+        const pi = lab.pi(name);
+        const kill = setTimeout(() => { try { process.kill(pi, "SIGKILL"); } catch {} }, Math.random() * 900);
+        await sleep(Math.random() * 600);
+        const text = `CHAOS-MESSAGE-${name}.`;
+        const reply = await lab.message(name, text);
+        await lab.waitResult(name);
+        clearTimeout(kill);
+        if (reply.details?.status === "started") return void (outcomes.resumed = (outcomes.resumed ?? 0) + 1); // it had ended before the call
+        const read = readFileSync(sessionFile, "utf8").split("\n").filter((l) => l.includes(INBOX_ENTRY) && l.includes(text)).length;
+        const note = notes(name)[0]?.content ?? "";
+        const told = reply.details.error ? "refused" : note.includes("not delivered") ? "accepted, then given back" : note ? "uncertain" : "read";
+        outcomes[told] = (outcomes[told] ?? 0) + 1;
+        assert.ok(read <= 1, `${name}: ${read} copies`);
+        if (told !== "uncertain") assert.equal(read, told === "read" ? 1 : 0, `${name}: told ${told}, ${reply.text}`);
+      }));
+    }
+    t.diagnostic(JSON.stringify(outcomes));
+  });
+
   it("none of this showed the user a warning", () => {
     assert.deepEqual(lab.notices, []);
   });
