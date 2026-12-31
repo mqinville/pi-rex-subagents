@@ -28,6 +28,7 @@ This is a Rex-only port of [pi-interactive-subagents](https://github.com/amosblo
 | `/heswiredin [directive]` | Toggle director mode, or enable it and submit a directive |
 | `/heswiredin on` / `/heswiredin off` | Explicitly enter or leave director mode |
 | `/heswiredin status` / `/heswiredin tasks` | Inspect the mode and tool selection, or show the task board |
+| `/heswiredin strict on` / `strict review` / `strict off` | Require evidence for each acceptance check, optionally with an independent review, or restore default verification |
 | `/heswiredin reconnect` | Reconnect a restored or interrupted queue. Asks first, because it starts a director turn |
 | `/heswiredin review T1 [offset]` | Inspect the isolated checkout's Git evidence and cleanup eligibility |
 | `/heswiredin integrate T1 <full worker SHA>` | Preview and confirm the exact Git integration, or reconcile a previous interrupted approval |
@@ -58,7 +59,7 @@ Use a persistent main pi session in Rex. Switch modes while the parent is idle a
 The director can `read`, coordinate workers, manage tasks and ask questions. The extension limits active tools **and** blocks other tool calls at execution time, including nested calls. It does not grant previously disabled worker tools. This is a division of responsibilities, not a sandbox: workers retain their own profiles and permissions. Parent-only review extensions do not automatically run in workers. Shared tasks can run together only when both declare non-overlapping `files`. An omitted or empty list reserves the whole shared checkout, even for a read-only task. Use `queue` to let a conflicting assignment wait. These declarations guide scheduling; they don't lock files or constrain ad hoc workers. Opt into [worker worktrees](docs/worker-worktrees.md) for filesystem separation.
 
 - **Tasks:** the director sets a shared brief, creates tasks with acceptance checks and dependencies, then authorizes named assignments. Only verified prerequisites count; isolated prerequisites also require integration. Creating a task alone never starts work.
-- **Review:** each assignment asks for a final JSON report with the task ID, summary, paths, checks and blockers. A successful process exit means *awaiting review*, even if the report is missing or invalid. The director reads relevant files, requests independent checks as needed and records evidence for a specific run. Verification is a judgment, not user approval or proof that a test ran.
+- **Review:** each assignment asks for a final JSON report with the task ID, summary, paths, checks and blockers. A successful process exit means *awaiting review*, even if the report is missing or invalid. The director reads relevant files, requests independent checks as needed and records evidence for a specific run. Verification is a judgment, not user approval or proof that a test ran. [Strict verification](docs/strict-verification.md) can require per-check observations and an independent verdict tied to the reviewed revision. It never replaces your integration approval.
 - **Corrections:** the director can send the work back to the original session. Each retry gets a fresh run ID; stale results cannot verify a newer attempt. Reopening verified work invalidates dependent reviews. If a session cannot be resumed, inspect partial work before assigning a new owner with a reason.
 - **Leaving:** disabling the mode does not stop workers or erase tasks. Director-owned results remain visible without waking the unrestricted parent. Existing unrelated workers retain their normal behavior. Re-enter to continue.
 - **Recovery:** mode and previous tools follow the pi session branch; forks start off. The board and workers belong to the parent session, not a transcript branch: `/tree` does not undo real work. `artifacts/<sessionId>/director-tasks.json` and `director-results/` hold the board and pending results. After `/reload` or resume, inspect `/heswiredin tasks` if a dispatch was interrupted. A moved board must be managed from its original workspace. Use one parent process per session.
@@ -114,7 +115,7 @@ The mouse works in pi's fullscreen mode. In regular mode the terminal keeps mous
 
 | Tool | Description |
 | --- | --- |
-| `director_task` | *(director mode only)* `brief`, `create`, `show`, `update`, `assign`, `queue`, `cancel`, `prioritize`, `correct`, `review`, `verify`, `reopen`. Assignments launch asynchronously. |
+| `director_task` | *(director mode only)* `brief`, `create`, `show`, `update`, `assign`, `queue`, `cancel`, `prioritize`, `correct`, `review`, `reviewer`, `verify`, `reopen`. Assignments launch asynchronously. |
 | `subagent` | Spawn a sub-agent in its own Rex pane (async) |
 | `subagent_message` | Message a sub-agent by name. Steers it if it is running, resumes its session if it has finished |
 | `subagent_interrupt` | Cancel a running sub-agent's current turn by name, including a stuck tool call, keeping its session and pane. Optional new instructions are sent once the stop is confirmed |
