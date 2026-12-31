@@ -20,7 +20,6 @@ import {
 import { homedir } from "node:os";
 import {
   applyViewAction,
-  blockExists,
   closeSubagentBlock,
   createGroupState,
   findBlock,
@@ -39,11 +38,8 @@ import {
   type ViewAction,
 } from "./rex.ts";
 import {
-  classifyReattach,
   launchProcessAlive,
   readExitCodeFile,
-  readSessionState,
-  sessionStatePath,
   writeSessionState,
   type PersistedFailed,
   type PersistedSubagent,
@@ -52,6 +48,7 @@ import { registerDirector } from "./director/index.ts";
 import type { Assignment } from "./director/delivery.ts";
 import { git, validateOwnership, validateWorkspace, type Workspace } from "./director/worktree.ts";
 import { deliver } from "./lifecycle/delivery.ts";
+import { fromPersisted, loadSavedState, recoverRuns, reserveSaved, toPersisted } from "./lifecycle/recovery.ts";
 import {
   collectResult,
   discardSidecars,
@@ -2987,63 +2984,6 @@ let persistArtifactDir: string | null = null;
 let stateReady = true;
 let writeWarning = false;
 
-function toPersisted(r: RunningSubagent): PersistedSubagent {
-  return {
-    id: r.id,
-    director: r.director,
-    name: r.name,
-    task: r.task,
-    agent: r.agent,
-    blockId: r.blockId,
-    layerId: r.layerId ?? null,
-    sessionFile: r.sessionFile,
-    startTime: r.startTime,
-    activityFile: r.activityFile,
-    launchScriptFile: r.launchScriptFile,
-    exitCodeFile: r.exitCodeFile ?? "",
-    pidFile: r.pidFile ?? "",
-    cli: r.cli,
-    sentinelFile: r.sentinelFile,
-    interactive: r.interactive,
-    entryCountBefore: r.entryCountBefore,
-    resumedSessionId: r.resumedSessionId,
-    ...(r.registryDir ? { registryDir: r.registryDir } : {}),
-    ...(r.inbox ? { inbox: r.inbox } : {}),
-    ...(r.askId ? { askId: r.askId } : {}),
-    ...(r.reportedToolCalls?.size ? { reportedToolCalls: [...r.reportedToolCalls] } : {}),
-  };
-}
-
-function fromPersisted(p: PersistedSubagent): RunningSubagent {
-  return {
-    id: p.id,
-    director: p.director,
-    name: p.name,
-    task: p.task,
-    agent: p.agent,
-    blockId: p.blockId,
-    layerId: p.layerId,
-    startTime: p.startTime,
-    sessionFile: p.sessionFile,
-    launchScriptFile: p.launchScriptFile,
-    exitCodeFile: p.exitCodeFile || undefined,
-    pidFile: p.pidFile || undefined,
-    activityFile: p.activityFile,
-    cli: p.cli,
-    sentinelFile: p.sentinelFile,
-    interactive: p.interactive,
-    entryCountBefore: p.entryCountBefore,
-    resumedSessionId: p.resumedSessionId,
-    reportedToolCalls: new Set(p.reportedToolCalls ?? []),
-    // Older state files don't have it: they are the main session's own.
-    registryDir: p.registryDir ?? persistArtifactDir ?? undefined,
-    askId: p.askId,
-    // Only a flag: the path always follows from this session and the run.
-    inbox: p.inbox ? inboxDir(persistArtifactDir ?? p.registryDir!, p.id) : undefined,
-    statusState: createStatusState({ source: p.cli === "claude" ? "claude" : "pi", startTimeMs: p.startTime }),
-  };
-}
-
 /** Write every running/failed subagent of the main session to disk. */
 function persistSessionState(): void {
   if (!isMainSession() || !persistArtifactDir || !stateReady) return;
@@ -3198,17 +3138,16 @@ async function checkViewForClosedPanes(): Promise<void> {
  */
 async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void> {
   if (!persistArtifactDir) return;
+  const artifactDir = persistArtifactDir;
   const lifetime = getModuleAbortSignal();
-  const state = readSessionState(persistArtifactDir);
-  if (!state && existsSync(sessionStatePath(persistArtifactDir))) {
-    throw new Error(`Cannot read ${sessionStatePath(persistArtifactDir)}. Existing state preserved; repair it and reload.`);
-  }
+  const state = loadSavedState(artifactDir);
+  const triggerAway = reason === "reload";
   if (!state) {
     stateReady = true;
     try {
-      pruneInboxes(pi, persistArtifactDir);
+      pruneInboxes(pi, artifactDir);
     } catch {}
-    directors.get(pi)?.recover(latestCtx!, [], reason === "reload");
+    directors.get(pi)?.recover(latestCtx!, [], triggerAway);
     return;
   }
   const gctx = groupContext;
@@ -3216,61 +3155,38 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
   failedSubagents.clear();
   for (const f of state.failed) failedSubagents.set(f.name, f);
 
-  const triggerAway = reason === "reload";
-  // Reserve every run before the first await. A concurrent completion may
-  // persist the whole map while another block is still being inspected.
-  const restored: RunningSubagent[] = [];
-  for (const p of state.running) {
-    if (runningSubagents.has(p.id)) continue;
-    const running = fromPersisted(p);
-    runningSubagents.set(p.id, running);
-    restored.push(running);
-  }
+  const restored = reserveSaved(state.running, runningSubagents, artifactDir);
   stateReady = true;
-  let delivered: Set<string> | undefined;
   try {
-    pruneInboxes(pi, persistArtifactDir); // before anything new can be launched
+    pruneInboxes(pi, artifactDir); // before anything new can be launched
   } catch {}
+  let delivered: Set<string> | undefined;
   try {
     delivered = directors.get(pi)?.recover(latestCtx!, [...runningSubagents.keys()], triggerAway);
   } catch (error) {
     latestCtx?.ui.notify(`Director recovery failed: ${error}`, "error");
   }
-  for (const running of restored) {
-    if (running.director && delivered?.has(running.id)) {
+  const recovered = await recoverRuns(restored, delivered, {
+    current: (running) => !lifetime.aborted && runningSubagents.get(running.id) === running,
+    alive: (running) => workerAlive(running, running.director ? running.launchScriptFile : undefined),
+    drop(running) {
       try {
         if (running.inbox) finishInbox(pi, running.inbox, running);
       } catch {}
       runningSubagents.delete(running.id);
       directors.get(pi)?.wake();
-      continue;
-    }
-    const exists = await blockExists(running.blockId).catch(() => null);
-    if (lifetime.aborted || runningSubagents.get(running.id) !== running) return;
-    // Liveness first: a process that ends in between has written its exit code by then.
-    const alive = workerAlive(running, running.director ? running.launchScriptFile : undefined);
-    const exitCode = readExitCodeFile(running.exitCodeFile);
-    const decision = classifyReattach({
-      blockExists: exists,
-      exitCode,
-      processAlive: alive,
-      holdUnproven: !!running.director,
-    });
-
-    if (decision === "watch") {
-      // Finished while away → follow the away rule; still running → normal delivery.
-      startWatching(pi, running, { triggerTurn: exitCode !== null ? triggerAway : true });
-      continue;
-    }
-    const result = await finishSubagent(
-      running,
-      decision === "finished" ? { kind: "exited", exitCode: exitCode! } : { kind: "lost" },
-      lifetime,
-    );
-    if (lifetime.aborted) return;
-    try { complete(pi, running, result, triggerAway); }
-    catch (error) { latestCtx?.ui.notify(`Result for ${running.name} needs recovery: ${error}`, "error"); }
-  }
+    },
+    // Finished while away → follow the away rule; still running → normal delivery.
+    watch: (running, away) => startWatching(pi, running, { triggerTurn: away ? triggerAway : true }),
+    async finish(running, outcome) {
+      const result = await finishSubagent(running, outcome, lifetime);
+      if (lifetime.aborted) return false;
+      try { complete(pi, running, result, triggerAway); }
+      catch (error) { latestCtx?.ui.notify(`Result for ${running.name} needs recovery: ${error}`, "error"); }
+      return true;
+    },
+  });
+  if (!recovered) return;
 
   persistSessionState();
   if (runningSubagents.size > 0 || failedSubagents.size > 0) {
@@ -3492,7 +3408,7 @@ export const __test__ = {
   startWatching,
   statusConfig,
   toPersisted,
-  fromPersisted,
+  fromPersisted: (p: PersistedSubagent) => fromPersisted(p, persistArtifactDir),
   getToolExtensionPath,
   resolveToolExtensions,
   resolveRunningByName,
