@@ -1,11 +1,14 @@
 /** Wait reasons, stall notices and bounded fairness of the director queue (#12), on a clock the tests control. */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board, type Ticket } from "../pi-extension/subagents/director/tasks.ts";
 import { ContextChanged, Scheduler, type Clock, type Workers } from "../pi-extension/subagents/director/scheduler.ts";
+import { git } from "../pi-extension/subagents/director/worktree.ts";
+import { planIntegration, integrate } from "../pi-extension/subagents/director/integration.ts";
+import { checkout, review } from "../pi-extension/subagents/director/workspaces.ts";
 
 const MINUTE = 60_000;
 
@@ -349,4 +352,73 @@ test("a stream of later tasks that keep passing is one stall, not a new one per 
   }
   assert.equal(stalls().length, 1);
   assert.match(stalls()[0], /T2 waiting for 30m: T2 can't share the checkout/);
+});
+
+test("shared dependencies are visited once, however many paths lead to them", async t => {
+  const { board, scheduler, create, add } = fixture(t);
+  const ids = [create(), create()];
+  while (ids.length < 36) ids.push(create(undefined, ids.slice(-2)));
+  const last = add(undefined, ids.slice(-2));
+  const started = performance.now();
+  await scheduler.wake();
+  assert.match(board.show(last), /next: assign T1, or assign T2\n|next: assign T2, or assign T1\n/);
+  assert.ok(performance.now() - started < 3000, "millions of paths would take far longer");
+});
+
+test("a passed task whose checkout isn't ready holds nobody back, until it is", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "stalls-git-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const parent = join(root, "project");
+  mkdirSync(parent);
+  const commit = (cwd: string, content: string) => {
+    writeFileSync(join(cwd, "base"), content);
+    git(cwd, "add", "base");
+    git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", content);
+  };
+  git(parent, "init", "-q", "-b", "main");
+  commit(parent, "base");
+  const board = new Board(root, parent);
+  const add = (files: string[], depends: string[] = [], isolated = false) => {
+    const id = board.create({ title: "job", checks: ["test"], files, depends });
+    board.enqueue({ id, owner: `w${id}`, agent: "worker", profile: "same", resume: false, replaceMissing: false, isolated });
+    return id;
+  };
+  const dep = add(["base"], [], true);
+  board.take(dep, "dep");
+  const workspace = checkout(board, "s", dep, "dep", false)!;
+  commit(workspace.path, "worker");
+  board.finish("dep", "completed", "done");
+  review(board, "s", dep);
+  board.verify(dep, "dep", "ok");
+  const plan = planIntegration(workspace, board.attempt(dep)!.reviewed!);
+  board.approve(dep, board.attempt(dep)!, plan);
+  integrate(workspace, plan);
+  board.integrationResult(dep, board.attempt(dep)!);
+
+  const first = add(["first"]);
+  board.take(first, "first");
+  const writer = add([], [dep]);
+  const [a, b, c, d] = ["a", "b", "c", "d"].map(f => add([f]));
+  const passed = () => board.queue.find(q => q.id === writer)?.bypassed;
+  const dirt = join(parent, "dirt");
+
+  writeFileSync(dirt, "");
+  board.take(a, "a");
+  assert.equal(passed(), undefined, "passing doesn't count while the checkout is dirty");
+  rmSync(dirt);
+  board.take(b, "b");
+  board.take(c, "c");
+  assert.equal(passed(), 2);
+  assert.match(board.blocked(d)!, /waits behind/);
+  await null; // the answer is kept for one synchronous pass
+  writeFileSync(dirt, "");
+  assert.equal(board.blocked(d), undefined, "disjoint work goes on: the writer couldn't start anyway");
+  await null;
+  rmSync(dirt);
+  assert.match(board.blocked(d)!, /waits behind/);
+
+  const more = Array.from({ length: 40 }, (_, i) => add([`more${i}`]));
+  const started = performance.now();
+  for (const id of more) assert.match(board.blocked(id)!, /waits behind/);
+  assert.ok(performance.now() - started < 2500, "one Git check for the whole pass, not one per task");
 });

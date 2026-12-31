@@ -376,7 +376,10 @@ function dequeue(state: BoardState, id: string): Ticket {
 }
 
 /** The first steps that would make an unavailable dependency available. Other open dependencies may be behind it. */
-function dependencyCauses(state: BoardState, id: string, found = new Map<string, Cause>()): Map<string, Cause> {
+function dependencyCauses(state: BoardState, id: string, found = new Map<string, Cause>(), visited = new Set<string>()): Map<string, Cause> {
+  // Tasks can share dependencies, so there can be exponentially many paths to one.
+  if (visited.has(id)) return found;
+  visited.add(id);
   const task = find(state, id);
   const a = latest(task);
   const add = (key: string, next: string, after = ACTION_AFTER) => { found.set(key, { key, next, after }); };
@@ -384,7 +387,7 @@ function dependencyCauses(state: BoardState, id: string, found = new Map<string,
   if (available(task) || ticketFor(state, id)) return found;
   if (!a) {
     const open = openDependencies(state, task);
-    if (open.length) for (const dep of open) dependencyCauses(state, dep, found);
+    if (open.length) for (const dep of open) dependencyCauses(state, dep, found, visited);
     else add(`assign:${id}`, `assign ${id}`);
   } else if (a.status === "running") {
     add(`run:${a.runId}`, `wait for ${a.owner} to finish ${id}, or check its pane`, WORK_AFTER);
@@ -446,11 +449,32 @@ function blockerOf(state: BoardState, task: Task, launch?: Partial<Ticket>): Wai
   if (text) return { text, causes: [{ key: `checkout:${launch?.authorization ?? task.id}`, next: `resolve this, or cancel ${task.id}`, after: ACTION_AFTER }] };
 }
 
-/** Whether starting `later` makes `earlier` wait longer: files are all that `earlier` waits for, and they conflict. */
+/**
+ * Whether the checkout has what a shared ticket needs. This runs Git, and is
+ * asked for every task behind the ticket, so the answer is kept until the
+ * current synchronous pass ends. `begin` always checks for itself.
+ */
+let readiness: WeakMap<Ticket, boolean> | undefined;
+function checkoutReady(state: BoardState, ticket: Ticket): boolean {
+  if (!readiness) {
+    readiness = new WeakMap();
+    queueMicrotask(() => { readiness = undefined; });
+  }
+  let ready = readiness.get(ticket);
+  if (ready === undefined) readiness.set(ticket, ready = !prerequisiteBlocker(state, find(state, ticket.id), !!ticket.isolated));
+  return ready;
+}
+
+/**
+ * Whether starting `later` makes `earlier` wait longer: files are all that
+ * `earlier` waits for, and they conflict. A checkout that isn't ready for
+ * `earlier` would keep it waiting anyway. Checked last, because it runs Git.
+ */
 function delays(state: BoardState, later: Ticket, earlier: Ticket): boolean {
   const task = find(state, earlier.id);
   return !!fileConflict(task, earlier.isolated, find(state, later.id), later.isolated) &&
-    openDependencies(state, task).length === 0 && !!runningBlocker(state, task, earlier)?.files;
+    openDependencies(state, task).length === 0 && !!runningBlocker(state, task, earlier)?.files &&
+    checkoutReady(state, earlier);
 }
 
 /**
