@@ -75,7 +75,21 @@ Whether a run has an inbox is recorded when it is launched; it is never guessed 
 
 `node test/bench/communication.ts` from a Rex terminal; MacBook with M3 Pro and 18 GB, macOS 26.6, Node 26, Rex 1.0.1, pi 1.11.0. Real pi processes and Rex panes, a local scripted provider that answers at once, so **no model time is included**. `LAB_EXTENSION` runs the same script against another checkout; "before" is d66583d.
 
-@@TABLE@@
+| Median (p90), ms | Before | After | n |
+| --- | --- | --- | --- |
+| Message to an idle worker, until its model request | 49 (54) | 43 (50) | 60 |
+| The `subagent_message` call itself | 46 (51) | 39 (50) | 60 |
+| Spawn, until the first model request | 442 (482) | 438 (467) | 20 |
+| Resume, until the first model request | 441 (514) | 444 (471) | 20 |
+
+| Messages sent at a bad moment | Before | After |
+| --- | --- | --- |
+| Before the worker is up (10) | 10 reported delivered, 0 read | 10 saved, 10 read |
+| 0 ms after the request for its last reply (10) | 10 reported delivered, 0 read | 6 accepted and read, 4 refused with the reason |
+| 50 ms after it (10) | 1 reported delivered and lost, 9 errors | 10 refused with the reason |
+| 150 ms to 1.2 s after it (50) | 50 resumed and read | 49 resumed and read, 1 refused with the reason |
+| **Lost without a word (80)** | **21** | **0** |
+| Unsent text in the worker's pane | submitted with the message | untouched |
 
 Delivery was the reason for the change; speed was not. Limits: one machine, small samples, other programs running, memory as resident size of the process tree.
 
@@ -85,7 +99,12 @@ The alternative is to keep a finished worker's process for its next assignment i
 
 | | Exit and resume | Warm process |
 | --- | --- | --- |
-@@WARM@@
+| Follow-up until the model request, short conversation | 444 ms | 43 ms |
+| The same, 2 MB transcript | 809 ms | 48 ms |
+| The same, tools and extensions of the bundled `worker` | 501 ms | not measured |
+| Memory while idle | none | 126–167 MB per worker, 206 MB with the 2 MB transcript; no steady growth over 60 follow-ups |
+| CPU while idle | none | about 0.1 % |
+| Processes and panes while idle | none | 2 processes and a pane |
 | Prompt sent to the model | identical prefix (checked), so provider caching works the same | the same |
 | Integration and cleanup of its worktree | allowed: the process is gone | must stay blocked, or the process must be retired first |
 | Permissions, profile, workspace | checked again at every launch, in the launch script too | need a second path that revalidates inside a running process |
