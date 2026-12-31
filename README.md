@@ -54,7 +54,7 @@ This is a Rex-only port of [pi-interactive-subagents](https://github.com/amosblo
 
 Use a persistent main pi session in Rex. Switch modes while the parent is idle and has no messages queued. `WIRED IN` in the footer shows live task counts; the Subagents box still shows the actual workers. You can chat, change requirements, answer questions and use the panes as usual. A directive while already on starts another request. Switching off restores the previous active tool set, not a preset.
 
-The director can `read`, coordinate workers, manage tasks and ask questions. The extension limits active tools **and** blocks other tool calls at execution time, including nested calls. It does not grant previously disabled worker tools. This is a division of responsibilities, not a sandbox: workers retain their own profiles and permissions. Parent-only review extensions do not automatically run in workers. File declarations catch overlaps between running shared assignments; they don't lock files. Opt into [worker worktrees](docs/worker-worktrees.md) for filesystem separation.
+The director can `read`, coordinate workers, manage tasks and ask questions. The extension limits active tools **and** blocks other tool calls at execution time, including nested calls. It does not grant previously disabled worker tools. This is a division of responsibilities, not a sandbox: workers retain their own profiles and permissions. Parent-only review extensions do not automatically run in workers. Shared tasks can run together only when both declare non-overlapping `files`. An omitted or empty list reserves the whole shared checkout, even for a read-only task. Use `queue` to let a conflicting assignment wait. These declarations guide scheduling; they don't lock files or constrain ad hoc workers. Opt into [worker worktrees](docs/worker-worktrees.md) for filesystem separation.
 
 - **Tasks:** the director sets a shared brief, creates tasks with acceptance checks and dependencies, then authorizes named assignments. Only verified prerequisites count; isolated prerequisites also require integration. Creating a task alone never starts work.
 - **Review:** each assignment asks for a final JSON report with the task ID, summary, paths, checks and blockers. A successful process exit means *awaiting review*, even if the report is missing or invalid. The director reads relevant files, requests independent checks as needed and records evidence for a specific run. Verification is a judgment, not user approval or proof that a test ran.
@@ -395,10 +395,13 @@ If another package also registers a `subagent` tool (for example `npm:pi-subagen
 npm install
 npm test                  # unit tests (Rex mocked)
 npm run typecheck
+npm run test:orchestration  # one complete project in a scratch Rex session, no paid model calls
 node --test --test-concurrency=1 test/integration/{director*,messaging}.test.ts  # real Pi/Rex, scripted local provider
 node test/bench/communication.ts  # message, resume and startup latency, memory, losses
 npm run test:integration  # real Rex, scratch sessions; the lifecycle tests make cheap LLM calls
 ```
+
+Run `npm run test:orchestration` from a Rex terminal with Pi and Git on `PATH`. It uses scripted responses to drive real Pi workers through parallel assignments, a failure and correction, parent restart, review and integration. The test confirms integrations only in a disposable Git repository and checks that dependent work sees the integrated changes. It tests orchestration, not a model's ability to plan a project.
 
 [docs/rex-notes.md](docs/rex-notes.md) records the Rex API calls this relies on, with request and response shapes.
 
