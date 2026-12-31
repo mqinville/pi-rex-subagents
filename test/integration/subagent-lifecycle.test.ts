@@ -9,7 +9,7 @@
  *
  * Cost: a few cents per run. Duration: a few minutes.
  *
- *   npm run test:integration   (from a Rex terminal)
+ *   PI_TEST_ALLOW_PAID=1 node --test test/integration/subagent-lifecycle.test.ts   (from a Rex terminal)
  *
  * Configuration:
  *   PI_TEST_MODEL     — model for the parent pi (default: anthropic/claude-haiku-5-5)
@@ -39,11 +39,12 @@ import {
   type TestEnv,
 } from "./harness.ts";
 
-if (!rexAvailable()) {
-  console.log("⚠️  Not inside Rex — skipping subagent lifecycle integration tests.");
-}
+// Gate the suite itself: direct invocations and test globs must be safe too.
+const skip = process.env.PI_TEST_ALLOW_PAID !== "1"
+  ? "Paid model calls disabled; set PI_TEST_ALLOW_PAID=1 to opt in"
+  : !rexAvailable() && "Requires a Rex terminal";
 
-describe("subagent-lifecycle", { skip: !rexAvailable(), timeout: PI_TIMEOUT * 4 }, () => {
+describe("subagent-lifecycle", { skip, timeout: PI_TIMEOUT * 4 }, () => {
   let env: TestEnv;
 
   before(() => {

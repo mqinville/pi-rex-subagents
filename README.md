@@ -400,7 +400,9 @@ npm run typecheck
 npm run test:orchestration  # one complete project in a scratch Rex session, no paid model calls
 node --test --test-concurrency=1 test/integration/{director*,messaging}.test.ts  # real Pi/Rex, scripted local provider
 node test/bench/communication.ts  # message, resume and startup latency, memory, losses
-npm run test:integration  # real Rex, scratch sessions; the lifecycle tests make cheap LLM calls
+npm run test:integration  # scratch Rex sessions; paid lifecycle suite skipped by default
+# Optional: real model calls, incurs usage costs
+PI_TEST_ALLOW_PAID=1 node --test test/integration/subagent-lifecycle.test.ts
 ```
 
 Run `npm run test:orchestration` from a Rex terminal with Pi, Node and Git 2.38+ on `PATH`. It uses scripted responses to drive real Pi workers through parallel assignments, a failure and correction, parent restart, review and integration. The test confirms integrations only in a disposable Git repository and checks that dependent work sees the integrated changes. It tests orchestration, not a model's ability to plan a project.
