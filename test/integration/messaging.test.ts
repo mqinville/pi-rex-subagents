@@ -1,0 +1,285 @@
+/**
+ * Messages to running subagents, end to end (#8): real pi workers in real Rex
+ * panes and a scripted local provider. The parent is this process (see
+ * comms-lab.ts), so failures can be injected at exact moments: workers are
+ * frozen and killed, and the parent goes away in the middle of a call.
+ *
+ *   node --test test/integration/messaging.test.ts   (from a Rex terminal)
+ */
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { INBOX_ENTRY, listInbox } from "../../pi-extension/subagents/inbox.ts";
+import { CommsLab, type LabReply } from "./fixtures/comms-lab.ts";
+import { api, rexAvailable, sleep } from "./harness.ts";
+
+const ROOT = join(import.meta.dirname, "../..");
+
+describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_000 }, () => {
+  const lab = new CommsLab();
+  before(() => lab.start());
+  after(() => lab.stop());
+
+  const file = (name: string) => join(lab.env.dir, name);
+  const waitFor = (name: string) => `for i in $(seq 300); do [ -f ${name} ] && break; sleep .1; done; echo released`;
+  /** A worker whose first turn runs a tool until `release()`; later turns only reply. */
+  async function busy(name: string, agent: "lab-auto" | "lab-stay" = "lab-auto") {
+    const marker = `BUSY-${name}.`;
+    lab.provider.script(marker, (_r, turn): LabReply => (turn === 0 ? { bash: waitFor(`go-${name}`) } : { text: `${name} replied` }));
+    await lab.spawn(name, agent, marker);
+    await lab.until(() => lab.activity(name)?.toolActive, `${name} to run its tool`);
+    return { release: () => writeFileSync(file(`go-${name}`), "") };
+  }
+  async function idle(name: string) {
+    await lab.spawn(name, "lab-stay", `IDLE-${name}.`);
+    await lab.waitPhase(name, "waiting");
+    await sleep(300);
+  }
+  /** Copies of `text` in the worker's transcript, as messages from the parent. */
+  const copies = (name: string, text: string) =>
+    lab.transcript(name).split("\n").filter((l) => l.includes(INBOX_ENTRY) && l.includes(text)).length;
+  const notes = (name: string) =>
+    lab.sent.filter((s) => s.message.customType === "subagent_status" && s.message.content.includes(`"${name}" ended without`)).map((s) => s.message);
+  const signal = (name: string, sig: string) => process.kill(lab.pi(name), sig);
+  const type = (name: string, text: string) => {
+    const block = lab.running(name).blockId;
+    api(block, "block.event", { block_id: block, event: { type: "paste", payload: { text } } });
+  };
+  const accepted = (r: { text: string; details: any }) => assert.match(r.details?.delivery ?? r.text, /^(accepted|read)$/, r.text);
+
+  it("three busy workers each accept their own message, long before they are done", async () => {
+    const names = ["ann", "bob", "cy"];
+    const workers = await Promise.all(names.map((n) => busy(n)));
+    const replies = await Promise.all(names.map((n) => lab.message(n, `ONLY-FOR-${n}`)));
+    for (const [i, name] of names.entries()) {
+      assert.equal(replies[i].details.delivery, "accepted");
+      assert.match(replies[i].text, /accepted by.*next turn boundary.*not that it acted on it/);
+      assert.equal(copies(name, "ONLY-FOR"), 0, "accepted, not read");
+      assert.equal(lab.results(name).length, 0, "accepted, not finished");
+      assert.match((await lab.tool("subagent_status", { name })).text, /1 message accepted but not read yet/);
+    }
+    for (const w of workers) w.release();
+    for (const name of names) {
+      await lab.waitResult(name);
+      for (const other of names) assert.equal(copies(name, `ONLY-FOR-${other}`), other === name ? 1 : 0, `${other}'s message in ${name}`);
+      assert.deepEqual(notes(name), []);
+    }
+  });
+
+  it("several messages arrive in order, in the turn after the tool call", async () => {
+    const { release } = await busy("order");
+    await Promise.all(["M-1", "M-2", "M-3"].map((m) => lab.message("order", m)));
+    release();
+    await lab.waitResult("order");
+    const next = lab.provider.seen("BUSY-order.")[1];
+    assert.match(next.text, /M-1[\s\S]*M-2[\s\S]*M-3/);
+  });
+
+  it("a frozen worker: clear failure, nothing read after it thaws, and a repeat arrives once", async () => {
+    await idle("frozen");
+    signal("frozen", "SIGSTOP");
+    const lost = await lab.message("frozen", "FROZEN-1");
+    assert.match(lost.details.error, /NOT delivered.*did not accept it in time.*withdrawn/);
+    signal("frozen", "SIGCONT");
+    await sleep(2500);
+    assert.equal(lab.provider.seen("FROZEN-1").length, 0);
+
+    accepted(await lab.message("frozen", "FROZEN-1"));
+    await lab.until(() => copies("frozen", "FROZEN-1"), "the repeated message");
+    await sleep(1500);
+    assert.equal(copies("frozen", "FROZEN-1"), 1);
+  });
+
+  it("the parent dies during a call and restarts: the repeated call finds the message, sent once", async () => {
+    const { release } = await busy("orphan");
+    void lab.message("orphan", "ORPHAN-1").catch(() => {}); // the outcome never reaches anyone
+    await lab.unload();
+    await sleep(500);
+    await lab.load("startup");
+    const retry = await lab.message("orphan", "ORPHAN-1");
+    accepted(retry);
+    assert.match(retry.text, /already sent this message; it was NOT sent again/);
+    release();
+    await lab.waitResult("orphan");
+    assert.equal(copies("orphan", "ORPHAN-1"), 1);
+  });
+
+  it("the parent reloads while workers are active: messages and results still arrive", async () => {
+    const { release } = await busy("reload");
+    accepted(await lab.message("reload", "BEFORE-RELOAD"));
+    await lab.unload("reload");
+    await lab.load("reload");
+    accepted(await lab.message("reload", "AFTER-RELOAD"));
+    release();
+    await lab.waitResult("reload");
+    assert.deepEqual([copies("reload", "BEFORE-RELOAD"), copies("reload", "AFTER-RELOAD")], [1, 1]);
+  });
+
+  it("a worker killed before reading: the parent is told, and resuming with the message delivers it once", async () => {
+    await busy("killed");
+    accepted(await lab.message("killed", "KILLED-1"));
+    signal("killed", "SIGKILL");
+    await lab.waitResult("killed");
+    assert.match(notes("killed")[0].content, /"KILLED-1": not delivered/);
+    assert.equal(copies("killed", "KILLED-1"), 0);
+
+    assert.equal((await lab.message("killed", "KILLED-1")).details.status, "started");
+    await lab.waitResult("killed", 2);
+    const user = lab.provider.requests.at(-1)!.messages.filter((m) => JSON.stringify(m).includes("KILLED-1"));
+    assert.equal(user.length, 1);
+  });
+
+  it("a transcript cut off mid-write: reported as uncertain, never replayed", async () => {
+    await busy("torn");
+    accepted(await lab.message("torn", "TORN-1"));
+    const { sessionFile } = lab.running("torn");
+    signal("torn", "SIGKILL");
+    appendFileSync(sessionFile, `{"type":"custom_message","customType":"${INBOX_ENTRY}","content":"TORN`);
+    await lab.waitResult("torn");
+    assert.match(notes("torn")[0].content, /"TORN-1": delivery uncertain, check before repeating/);
+    await sleep(1000);
+    assert.equal(lab.provider.seen("TORN-1").length, 0);
+  });
+
+  it("a replaced run: nothing meant for the old process reaches the new one, and no pane is typed into", async () => {
+    await busy("stale");
+    const old = { ...lab.running("stale") };
+    signal("stale", "SIGKILL");
+    await lab.waitResult("stale");
+    lab.provider.script("STALE-RESUME", (_r, turn) => (turn === 0 ? { bash: waitFor("go-stale2") } : { text: "ok" }));
+    await lab.message("stale", "STALE-RESUME");
+    const now = await lab.until(() => lab.running("stale"), "the resumed run");
+    await lab.until(() => lab.activity("stale")?.toolActive, "its tool");
+    assert.notEqual(now.id, old.id);
+
+    const steer = lab.mod.__test__.steerSubagent;
+    assert.match((await steer({ ...old, registryDir: lab.artifacts }, "STALE-1")).error, /was not sent|NOT delivered/);
+    // Even in the new run's inbox, the old address is refused by the process itself.
+    const misdirected = await steer({ ...old, inbox: now.inbox, pidFile: now.pidFile, launchScriptFile: now.launchScriptFile, exitCodeFile: now.exitCodeFile }, "STALE-2");
+    assert.match(misdirected.error, /not the run this was meant for/);
+    writeFileSync(file("go-stale2"), "");
+    await lab.waitResult("stale", 2);
+    assert.equal(lab.provider.seen("STALE-1").length + lab.provider.seen("STALE-2").length, 0);
+    assert.ok(!lab.screen("stale").includes("STALE-1"));
+  });
+
+  it("text the user is typing stays unsent, and what they do send still works", async () => {
+    await idle("draft");
+    type("draft", "my unsent draft");
+    await sleep(300);
+    accepted(await lab.message("draft", "!touch pwned"));
+    const request = await lab.until(() => lab.provider.seen("!touch pwned")[0], "the message");
+    assert.ok(!request.text.includes("my unsent draft"));
+    assert.ok(!existsSync(file("pwned")), "a message is text, not a command");
+    await lab.waitPhase("draft", "waiting");
+    execFileSync("rex", ["send-key", "-s", lab.running("draft").blockId, "-b", lab.running("draft").blockId, "enter"]);
+    await lab.until(() => lab.provider.seen("my unsent draft")[0], "the user's own message");
+  });
+
+  it("a question is answered once: a late picker answer is refused", async () => {
+    lab.provider.script("ASKER.", (r, turn) =>
+      turn === 0 ? { call: { name: "ask_question", args: { question: "Which database?" } } } : { text: `got it` });
+    await lab.spawn("asker", "lab-auto", "ASKER.");
+    await lab.until(() => lab.sent.some((s) => s.message.customType === "subagent_question"), "the question");
+    await lab.waitPhase("asker", "waiting");
+    const running = { ...lab.running("asker"), registryDir: lab.artifacts };
+    accepted(await lab.message("asker", "SQLite"));
+    const late = await lab.mod.__test__.steerSubagent(running, "Redis", undefined, { answer: true });
+    assert.match(late.error, /already answered|finished|ended/);
+    await lab.waitResult("asker");
+    assert.equal(lab.provider.seen("Redis").length, 0);
+    assert.equal(copies("asker", "SQLite"), 1);
+  });
+
+  it("interrupting a hung tool keeps earlier messages, and the new one follows them", async () => {
+    await busy("hung");
+    accepted(await lab.message("hung", "HUNG-EARLIER"));
+    const r = await lab.tool("subagent_interrupt", { name: "hung", message: "HUNG-NEW" });
+    assert.equal(r.details.status, "interrupted", r.text);
+    assert.equal(r.details.messageDelivered, true);
+    await lab.waitResult("hung");
+    assert.match(lab.provider.seen("HUNG-NEW")[0].text, /HUNG-EARLIER[\s\S]*HUNG-NEW/);
+    assert.deepEqual([copies("hung", "HUNG-EARLIER"), copies("hung", "HUNG-NEW")], [1, 1]);
+  });
+
+  it("an interrupted worker stays parked with its messages until the next one", async () => {
+    await busy("parked");
+    accepted(await lab.message("parked", "PARKED-1"));
+    assert.equal((await lab.tool("subagent_interrupt", { name: "parked" })).details.status, "interrupted");
+    await sleep(2000);
+    assert.equal(lab.provider.seen("PARKED-1").length, 0);
+    assert.equal(lab.results("parked").length, 0);
+    accepted(await lab.message("parked", "PARKED-2"));
+    await lab.waitResult("parked");
+    assert.match(lab.provider.seen("PARKED-2")[0].text, /PARKED-1[\s\S]*PARKED-2/);
+  });
+
+  it("a message during compaction waits for it", async () => {
+    lab.provider.script("COMPACT-ME", async (r) => {
+      if (JSON.stringify(r.messages).includes("summar")) await sleep(2500);
+      return { text: "word ".repeat(200) };
+    });
+    await lab.spawn("compact", "lab-stay", `COMPACT-ME ${"early ".repeat(2000)}`);
+    await lab.waitPhase("compact", "waiting");
+    accepted(await lab.message("compact", `again ${"filler ".repeat(30_000)}`));
+    await lab.until(() => copies("compact", "again"), "a second turn");
+    await lab.waitPhase("compact", "waiting");
+    await sleep(1000);
+    const before = lab.provider.requests.length;
+    type("compact", "/compact");
+    await sleep(300);
+    execFileSync("rex", ["send-key", "-s", lab.running("compact").blockId, "-b", lab.running("compact").blockId, "enter"]);
+    await lab.until(() => lab.provider.requests.length > before, `the summary request\n${lab.screen("compact").slice(-600)}`);
+    accepted(await lab.message("compact", "DURING-COMPACTION"));
+    await lab.until(() => lab.provider.seen("DURING-COMPACTION")[0], "the message after compaction");
+    const lines = lab.transcript("compact").split("\n");
+    assert.ok(lines.findIndex((l) => l.includes('"type":"compaction"')) < lines.findIndex((l) => l.includes("DURING-COMPACTION")));
+    assert.equal(copies("compact", "DURING-COMPACTION"), 1);
+  });
+
+  it("a nested worker messages its own subagent the same way", async () => {
+    lab.provider.script("LEAD.", (_r, turn): LabReply =>
+      turn === 0 ? { call: { name: "subagent", args: { agent: "lab-stay", name: "kid", task: "KID-TASK" } } }
+        : turn === 1 ? { bash: "sleep 2" }
+          : turn === 2 ? { call: { name: "subagent_message", args: { name: "kid", message: "TO-THE-KID" } } }
+            : { text: "ok" });
+    await lab.spawn("lead", "lab-lead", "LEAD.");
+    const request = await lab.until(() => lab.provider.requests.find((r) => r.text.includes("KID-TASK") && r.text.includes("TO-THE-KID") && !r.text.includes("LEAD.")), "the nested message");
+    assert.ok(request);
+    await lab.until(() => lab.transcript("lead").includes('"delivery":"accepted"') || lab.transcript("lead").includes('"delivery":"read"'), "its acknowledgement");
+  });
+
+  it("a worker launched by the previous version is typed to, and nothing is claimed", async () => {
+    const previous = file("previous");
+    mkdirSync(previous);
+    execFileSync("/bin/sh", ["-c", `git archive d66583d | tar -x -C "$0"`, previous], { cwd: ROOT });
+    symlinkSync(join(ROOT, "node_modules"), join(previous, "node_modules"));
+    await lab.unload();
+    await lab.load("startup", previous);
+    await idle("veteran");
+    assert.equal(lab.running("veteran").inbox, undefined);
+    await lab.unload("reload");
+    await lab.load("reload", ROOT);
+    const r = await lab.message("veteran", "FOR-THE-VETERAN");
+    assert.equal(r.details.delivery, "typed");
+    assert.match(r.text, /NOT confirmed/);
+    await lab.until(() => lab.provider.seen("FOR-THE-VETERAN")[0], "the typed message");
+    signal("veteran", "SIGKILL");
+    await sleep(1000);
+    assert.match((await lab.message("veteran", "TO-A-DEAD-PANE")).text, /Nothing was sent|resumed/);
+  });
+
+  it("message files are only readable by this user, and gone with the run", async () => {
+    const { release } = await busy("private");
+    await lab.message("private", "SECRET");
+    const { inbox } = lab.running("private");
+    assert.equal(execFileSync("stat", ["-f", "%Lp", inbox], { encoding: "utf8" }).trim(), "700");
+    const [m] = listInbox(inbox);
+    assert.ok(readFileSync(join(inbox, m.file), "utf8").includes("SECRET"));
+    release();
+    await lab.waitResult("private");
+    assert.ok(!existsSync(inbox));
+  });
+});

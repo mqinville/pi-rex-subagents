@@ -8,6 +8,7 @@
  * nothing costs money or touches the user's sessions. `LAB_EXTENSION` points
  * the lab at another checkout, to compare versions with the same script.
  */
+import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -93,6 +94,8 @@ const AGENTS = {
   "lab-auto": ["tools: read, bash", "auto-exit: true"],
   /** Stays open after each turn: a live, idle worker. */
   "lab-stay": ["tools: read, bash"],
+  /** May spawn workers of its own. */
+  "lab-lead": ["tools: read, bash", "subagent_agents: lab-stay", "auto-exit: true"],
 };
 
 export class CommsLab {
@@ -147,8 +150,7 @@ export class CommsLab {
   }
 
   /** Load the extension as a parent pi would. Again after `unload()`: a restarted parent. */
-  async load(reason = "startup"): Promise<void> {
-    const root = process.env.LAB_EXTENSION ?? join(import.meta.dirname, "../../..");
+  async load(reason = "startup", root = process.env.LAB_EXTENSION ?? join(import.meta.dirname, "../../..")): Promise<void> {
     this.mod = await import(`${join(root, "pi-extension/subagents/index.ts")}?lab=${Math.random()}`);
     this.handlers = new Map();
     const api: any = {
@@ -223,6 +225,12 @@ export class CommsLab {
       await sleep(5);
     }
     throw new Error(`Timeout waiting for ${what}\n${this.notices.join("\n")}`);
+  }
+
+  /** PID of the worker's pi, the child of its launch script. */
+  pi(name: string): number {
+    const script = readFileSync(this.running(name).pidFile, "utf8").trim();
+    return Number(execFileSync("/usr/bin/pgrep", ["-P", script], { encoding: "utf8" }).trim().split("\n")[0]);
   }
 
   screen(name: string): string {

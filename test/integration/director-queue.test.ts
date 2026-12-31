@@ -228,6 +228,22 @@ describe("director queue", { skip: !rexAvailable(), timeout: 300_000 }, () => {
     await assertShown(slotsLine(2, 1));
   });
 
+  stage("messaging a running worker at the cap takes no slot, launch or authorization", async () => {
+    const saved = board();
+    const { results } = await session.step({ name: "subagent_message", args: { name: owner("beta"), message: "STEER-BETA" } });
+    assert.match(results[0].text, /Message accepted by running subagent/);
+    await assertRunning("beta", "epsilon");
+    assert.deepEqual(board().queue, saved.queue);
+    assert.deepEqual(board().tasks, saved.tasks);
+    await assertShown(slotsLine(2, 1));
+
+    // A queued owner has no process: a message does not start one ahead of its turn.
+    const early = await session.step({ name: "subagent_message", args: { name: owner("zeta"), message: "STEER-ZETA" } });
+    assert.match(early.results[0].text, /queued|reserved|No subagent|full|slots|capacity/i);
+    await assertNeverStarted("zeta");
+    assert.deepEqual(board().queue, saved.queue);
+  });
+
   stage("a queued dependent starts only once verified and a slot is free", async () => {
     await verify("alpha", managedResults(id.alpha)[0].details.runId);
     await assertRunning("beta", "epsilon"); // verified, but both slots are taken
@@ -247,14 +263,16 @@ describe("director queue", { skip: !rexAvailable(), timeout: 300_000 }, () => {
 
   stage("totals cover every worker request exactly once", async () => {
     // alpha, beta, epsilon and zeta made two requests each; gamma's second one failed.
-    await assertShown(slotsLine(0, 0), dollars(9), usageLine(9));
+    // The message made beta run its command once more: one more request, counted once.
+    assert.equal(provider.requests.filter((r) => r.model === "worker" && r.messages.some((m) => textOf(m).includes("STEER-BETA"))).length, 2);
+    await assertShown(slotsLine(0, 0), dollars(10), usageLine(10));
 
     // A resumed session adds only its new turns.
     await director({ action: "correct", id: id.beta, text: "FIX-BETA: beta.txt must say fixed" });
     const run = await waitForRun(id.beta, 2);
     assert.equal(content("beta.txt"), "fixed");
     await verify("beta", run.runId);
-    await assertShown(usageLine(11));
+    await assertShown(usageLine(12));
   });
 
   stage("a budget pauses new dispatch until it is turned off", async () => {
@@ -266,7 +284,7 @@ describe("director queue", { skip: !rexAvailable(), timeout: 300_000 }, () => {
     assert.doesNotMatch(await tasksText(), /paused:/i);
 
     // Crossing the budget: a running worker finishes, the next one waits.
-    const budget = Number((cost(11) + 0.001).toFixed(6));
+    const budget = Number((cost(12) + 0.001).toFixed(6));
     await policy(`budget ${budget}`, (p) => p.budget === budget);
     assert.doesNotMatch(await tasksText(), /paused:/i);
     await director({ action: "assign", ...work("eta") });
@@ -278,7 +296,7 @@ describe("director queue", { skip: !rexAvailable(), timeout: 300_000 }, () => {
     await sleep(2000);
     assertQueue("theta");
     await assertNeverStarted("theta");
-    await assertShown(slotsLine(0, 1), usageLine(13), /paused: budget/i);
+    await assertShown(slotsLine(0, 1), usageLine(14), /paused: budget/i);
     assert.ok(!board().policy.paused, "a budget does not set the manual pause");
 
   });
@@ -286,7 +304,7 @@ describe("director queue", { skip: !rexAvailable(), timeout: 300_000 }, () => {
   stage("fresh parent process restores spend and queue, then reconnects permission checks", async () => {
     await session.restart();
     const restored = await tasksText();
-    assert.ok(restored.includes(usageLine(13)), restored);
+    assert.ok(restored.includes(usageLine(14)), restored);
     assert.match(restored, /paused: budget/i);
     assertQueue("theta");
     await policy("budget off", (p) => p.budget == null);
@@ -297,7 +315,7 @@ describe("director queue", { skip: !rexAvailable(), timeout: 300_000 }, () => {
     assertQueue();
     release("theta");
     await waitForRun(id.theta);
-    await assertShown(slotsLine(0, 0), usageLine(15));
+    await assertShown(slotsLine(0, 0), usageLine(16));
 
     await assertNeverStarted("delta");
     assert.equal(attempts("delta").length, 0);

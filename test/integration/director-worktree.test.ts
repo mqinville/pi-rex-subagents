@@ -12,6 +12,7 @@
  *
  * The stages build on each other: once one fails, the rest are skipped.
  */
+import { textOf } from "./fixtures/scripted-provider.ts";
 import { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -216,12 +217,24 @@ describe("director worktrees", { skip: !rexAvailable(), timeout: 300_000 }, () =
     assert.deepEqual(board().queue, saved.queue);
   });
 
+  stage("a message reaches the isolated worker in its own checkout and changes no record", async () => {
+    const saved = board();
+    const { results } = await session.step({ name: "subagent_message", args: { name: "worker-alpha", message: "STEER-ALPHA" } });
+    assert.match(results[0].text, /Message accepted by running subagent/);
+    assert.deepEqual(board().tasks, saved.tasks);
+    assertParent(base, "base");
+  });
+
   stage("both commit conflicting changes while the parent stays untouched", async () => {
     for (const name of ["alpha", "beta"]) writeFileSync(signal(`release-${name}`), "");
     await waitForRun(alpha);
     await waitForRun(beta);
     for (const [name, id] of [["alpha", alpha], ["beta", beta]]) {
       assert.equal(latest(id).status, "awaiting review");
+      const steered = provider.requests.filter((r) =>
+        r.messages.some((m) => textOf(m).includes("STEER-ALPHA")) && r.messages.some((m) => textOf(m).includes(`job-${name}`)) && r.model === "worker");
+      assert.equal(steered.length > 0, name === "alpha", "only its own worker read the message");
+      assert.equal(readFileSync(signal(`cwd-${name}`), "utf8").trim(), workspace(id));
       assert.equal(readFileSync(join(workspace(id), "shared.txt"), "utf8"), `${name}\n`);
       assert.notEqual(head(workspace(id)), base);
       assert.equal(git(workspace(id), "status", "--porcelain"), "");
