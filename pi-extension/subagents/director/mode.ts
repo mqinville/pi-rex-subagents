@@ -31,6 +31,7 @@ const SUBCOMMANDS = [
   { value: "off", label: "off", description: "Turn it off and restore the previous tools" },
   { value: "status", label: "status", description: "Show the mode, its tools and a summary" },
   { value: "tasks", label: "tasks", description: "Show tasks, queue and worker usage" },
+  { value: "reconnect", label: "reconnect", description: "Reconnect a restored or interrupted queue; asks before starting a turn" },
   { value: "review", label: "review", description: "Inspect Git evidence and cleanup safety: T1 [offset]" },
   { value: "integrate", label: "integrate", description: "Approve a verified worktree: T1 <full reviewed SHA>" },
   { value: "cleanup", label: "cleanup", description: "Remove a safe integrated worktree: T1" },
@@ -59,6 +60,8 @@ export interface ModeHooks {
   prompt: () => string;
   control?: (input: string) => string;
   workspace?: (input: string, ctx: ExtensionContext) => Promise<string>;
+  /** Reconnect the queue, after asking the user if that starts a model turn. Throws why it can't. */
+  reconnect?: (ctx: ExtensionContext) => Promise<string>;
   changed?: () => void;
 }
 
@@ -111,6 +114,7 @@ const USAGE = {
   off: "off",
   status: "status",
   tasks: "tasks",
+  reconnect: "reconnect",
   pause: "pause",
   resume: "resume",
   limit: "limit <positive integer>",
@@ -128,6 +132,7 @@ export type ParsedCommand =
   | { kind: "mode"; word: "" | "on" | "off" | "status" | "tasks" }
   | { kind: "control"; input: string }
   | { kind: "workspace"; input: string }
+  | { kind: "reconnect" }
   | { kind: "invalid"; usage: string }
   | { kind: "directive" };
 
@@ -180,6 +185,7 @@ export function parseCommand(input: string): ParsedCommand {
 
   if (!punctuation && isValid(word, args)) {
     if (word === "on" || word === "off" || word === "status" || word === "tasks") return { kind: "mode", word };
+    if (word === "reconnect") return { kind: "reconnect" };
     const workspace = word === "review" || word === "integrate" || word === "cleanup";
     return { kind: workspace ? "workspace" : "control", input: text };
   }
@@ -405,6 +411,12 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
         if (!isActive() || !hooks.workspace || !ctx.hasUI) return reject("workspace actions require interactive director mode.");
         try { ctx.ui.notify(await hooks.workspace(parsed.input, ctx), "info"); }
         catch (error) { reject(String(error)); }
+        return;
+      }
+      if (parsed.kind === "reconnect") {
+        if (!isActive() || !hooks.reconnect || !ctx.hasUI) return reject("reconnecting requires interactive director mode.");
+        try { ctx.ui.notify(await hooks.reconnect(ctx), "info"); }
+        catch (error) { reject(error instanceof Error ? error.message : String(error)); }
         return;
       }
       if (parsed.kind === "control") {

@@ -79,6 +79,7 @@ async function start(
       available: () => w.hooks.available(), summary: () => w.hooks.summary(),
       tasks: () => w.hooks.tasks(), prompt: () => w.hooks.prompt(),
       control: (input) => (w.effects.push(input), "controlled"),
+      reconnect: async () => (w.effects.push("reconnect"), "reconnected"),
       workspace: async (input) => (w.effects.push(input), "done"),
       changed: () => void w.effects.push("wake"),
     });
@@ -235,7 +236,7 @@ describe("director mode: switching", () => {
 describe("director mode: command grammar", () => {
   const sha = "a1".repeat(20);
   const malformed = [
-    "on now", "off please", "on 1", "off.", "status 2", "status?", "tasks all", "pause now", "resume all", "pause T1",
+    "on now", "off please", "on 1", "off.", "status 2", "status?", "tasks all", "reconnect now", "reconnect T1", "reconnect.", "pause now", "resume all", "pause T1",
     "limit", "limit 0", "limit -1", "limit 1.5", "limit 1e3", "limit abc", "limit two", "limit 2 3", "limit 2 workers",
     "limit=2", "limit: 2", "limit 2.", "limit 9007199254740992", `limit ${"9".repeat(400)}`,
     "budget", "budget 0", "budget -5", "budget $5", "budget 5 USD", "Budget 5 usd", "budget 5 US dollars", "budget USD 5",
@@ -255,7 +256,7 @@ describe("director mode: command grammar", () => {
   ];
   const directives = [
     "status page is broken, fix it", "do something", "do more", "on it: fix the login bug", "off-by-one error in the parser",
-    "status: the build fails, fix it", "tasks are failing in CI", "pause button does nothing", "resume the work on the parser",
+    "status: the build fails, fix it", "tasks are failing in CI", "pause button does nothing", "reconnect the websocket client", "resume the work on the parser",
     "limit the API to 5 requests per second", "budget page shows 5 USD twice",
     "cancel button is broken", "prioritize the failing tests", "review auth.ts", "review the changes from T1",
     "budgeting screen is wrong", "budget off-by-one error in the totals", "review t1.ts for leaks",
@@ -266,6 +267,7 @@ describe("director mode: command grammar", () => {
     for (const input of malformed) assert.equal(parseCommand(input).kind, "invalid", input);
     for (const input of directives) assert.equal(parseCommand(input).kind, "directive", input);
     for (const input of ["", "on", " OFF ", "Status", "tasks"]) assert.equal(parseCommand(input).kind, "mode", input);
+    assert.deepEqual(parseCommand("Reconnect"), { kind: "reconnect" });
     for (const input of ["limit 2", "budget 5", "budget .5", "budget OFF", "pause", "resume", "cancel t1", "prioritize T12"]) {
       assert.deepEqual(parseCommand(input), { kind: "control", input: input.toLowerCase() }, input);
     }
@@ -298,12 +300,16 @@ describe("director mode: command grammar", () => {
     const w = await start(SessionManager.inMemory(dir));
     await cmd(w, "budget 5");
     assert.match(w.notes.at(-1)!, /switch on before/);
+    await cmd(w, "reconnect");
+    assert.match(w.notes.at(-1)!, /requires interactive director mode/);
     assert.deepEqual(w.effects, []);
     await cmd(w, "on");
     w.effects.length = 0;
     await cmd(w, "Budget 5");
     await cmd(w, "limit 2");
-    assert.deepEqual(w.effects, ["budget 5", "limit 2"]);
+    await cmd(w, "reconnect");
+    assert.deepEqual(w.effects, ["budget 5", "limit 2", "reconnect"]);
+    assert.equal(w.notes.at(-1), "reconnected");
     assert.equal(w.requests.length, 0);
   });
 });

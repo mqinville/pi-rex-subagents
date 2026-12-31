@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
-import { registerMode } from "./mode.ts";
+import { COMMAND, registerMode } from "./mode.ts";
 import { Board, type Ticket } from "./tasks.ts";
 import { ContextChanged, Scheduler, prompt, toolFor, type Workers } from "./scheduler.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -37,10 +37,22 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
   let recovering = true;
   let scheduler: Scheduler | undefined;
   let closing = false;
-  // Pi exposes nested execution only through a tool context. Never reuse one
-  // across runtimes: after reload the first director tool call reconnects it.
+  // Pi exposes nested execution only through a tool context, never to a command.
+  // Never reuse one across runtimes, branches or an aborted authorization: the
+  // next director_task call, which /heswiredin reconnect can request, binds a new one.
   let executor: { callId: string; execute: ExtensionToolContext["executeTool"] } | undefined;
-  let pending: { callId: string; ticket: Ticket; message: string; args: unknown; assignment: Assignment; commit: () => void; obsolete?: boolean } | undefined;
+  let pending: {
+    callId: string; ticket: Ticket; message: string; args: unknown; assignment: Assignment;
+    commit: () => void; committed?: boolean; cancel: AbortController;
+  } | undefined;
+  let context: ExtensionContext | undefined;
+  let lostContext = "restored session";
+  /** Changes with every disconnection, so a reconnect confirmed for an earlier state is not sent. */
+  let epoch = 0;
+  let reconnecting = false; // waiting for the user's confirmation
+  let requested = false; // a reconnect turn was started and hasn't settled
+  /** director_task calls whose context was given up. Their nested calls must not launch anything. */
+  const stale = new Set<string>();
   const lifetime = new AbortController();
   const expectedFiles = new Set<string>();
   function disabled() {
@@ -52,11 +64,28 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
   const summary = () => problem || `${scheduler?.status() ?? ""} · ${board?.summary()}`;
   const show = (id?: string) => board ? `${scheduler?.status(true)}\n${board.show(id)}` : problem;
   function wake() { if (!closing && mode.active()) void scheduler?.wake(); }
-  function disconnect() {
+  const disconnectedReason = () => executor ? undefined : `${lostContext}; use director_task or /${COMMAND} reconnect`;
+  function disconnect(reason: string) {
+    epoch++;
+    if (executor) stale.add(executor.callId);
+    if (executor || pending) lostContext = reason;
     executor = undefined;
-    if (pending) pending.obsolete = true;
+    if (!pending) return;
+    stale.add(pending.callId);
+    // Before the commit nothing has launched: withdraw the request now, without
+    // waiting for its permission prompt. After it, the launch must run its course.
+    if (!pending.committed) pending.cancel.abort();
   }
-  pi.on("session_tree", disconnect);
+  function announce() {
+    if (mode.active() && board?.queue.length && !executor) context?.ui.notify(`Director queue disconnected: ${disconnectedReason()}.`, "warning");
+    mode.refresh();
+  }
+  const interrupted = () => {
+    if (!executor) return; // already given up by another listener of the same abort
+    disconnect("turn interrupted during dispatch");
+    announce();
+  };
+  pi.on("session_tree", () => disconnect("session branch changed"));
 
   // Pi waits for the current agent to abort *before* session_shutdown. Don't
   // hold that agent behind a permission UI that itself needs shutdown.
@@ -64,7 +93,7 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
     if (!signal) return scheduler!.wake();
     let release!: () => void;
     const aborted = new Promise<void>(resolve => { release = resolve; });
-    const interrupt = () => { disconnect(); release(); };
+    const interrupt = () => { interrupted(); release(); };
     signal.addEventListener("abort", interrupt, { once: true });
     try {
       await Promise.race([scheduler!.wake(), aborted]);
@@ -77,17 +106,20 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
     lifetime.abort();
     await scheduler?.stop();
   });
-  pi.on("session_start", (_, ctx) => {
+  pi.on("session_start", (event, ctx) => {
+    context = ctx;
+    lostContext = event.reason === "reload" ? "restored after /reload" : "restored after a restart";
     dir = workers.directory(ctx);
     parentId = ctx.sessionManager.getSessionId();
     inbox = new Inbox(dir);
     try {
       board = new Board(dir, ctx.cwd);
-      scheduler = new Scheduler(board, dir, { ...workers, launch }, {
-        disabled, expectedFiles, connected: () => !!executor, allows: tool => mode.allows(tool), refresh: () => mode.refresh(),
-        warn: message => ctx.ui.notify(message, "warning"),
-        failed: content => pi.sendMessage({ customType: "director_launch_error", display: true, content }, { triggerTurn: !closing && mode.active(), deliverAs: "steer" }),
-      });
+      const hooks = {
+        disabled, expectedFiles, connected: () => !!executor, disconnectedReason, allows: (tool: string) => mode.allows(tool), refresh: () => mode.refresh(),
+        warn: (message: string) => ctx.ui.notify(message, "warning"),
+        failed: (content: string) => pi.sendMessage({ customType: "director_launch_error", display: true, content }, { triggerTurn: !closing && mode.active(), deliverAs: "steer" }),
+      };
+      scheduler = new Scheduler(board, dir, { ...workers, launch }, hooks);
       if (board.workspace && board.workspace !== ctx.cwd) {
         problem = `Task board belongs to ${board.workspace}. Move back before assigning or verifying work.`;
         ctx.ui.notify(problem, "warning");
@@ -114,7 +146,60 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
       if (problem || !scheduler || recovering) throw new Error(problem || "Restoring workers");
       return scheduler.control(input);
     },
+    reconnect,
     prompt: () => `${instructions}\n${summary()}`,
+  });
+  // After the mode has followed the branch: on a branch with the mode off, the queue simply stays off.
+  pi.on("session_tree", announce);
+
+  /** Why the queue would stay held even with a fresh context. A full set of slots is not a hold. */
+  function held(): string | undefined {
+    const gate = disabled() ?? scheduler!.gate();
+    if (gate && !gate.startsWith("no free slots")) return gate;
+    const next = board!.queue.find(t => !board!.blocked(t.id) && !workers.busy(t.owner));
+    if (!next) return;
+    try {
+      if (workers.profile(next, prompt(board!, next)) === next.profile) return;
+      return `${next.id}: worker profile, session or prompt changed; cancel and reauthorize`;
+    } catch (error) { return `${next.id}: ${error}; cancel and reauthorize`; }
+  }
+
+  /** Ask for the one model turn that can give the queue a fresh, permission-checked tool context. */
+  async function reconnect(ctx: ExtensionContext): Promise<string> {
+    const started = epoch;
+    const done = () => {
+      if (problem || !board || !scheduler || closing) throw new Error(problem || "The task board is not available");
+      if (epoch !== started) throw new Error("The session changed meanwhile. Nothing was sent; run the command again.");
+      if (!board.queue.length) return "Nothing is queued, so there is nothing to reconnect.";
+      if (executor) return `The queue is already connected. ${scheduler.status()}`;
+      const hold = held();
+      if (hold) throw new Error(`Reconnecting would not start anything: ${hold}. Nothing was sent.`);
+      if (!ctx.isIdle() || ctx.hasPendingMessages()) throw new Error("pi is busy or has queued messages. Nothing was sent.");
+    };
+    if (reconnecting) throw new Error("A reconnect is already waiting for confirmation.");
+    const early = done();
+    if (early) return early;
+    reconnecting = true;
+    try {
+      const confirmed = await ctx.ui.confirm("Reconnect the director queue?",
+        `${board!.queue.length} queued; ${lostContext}.\n` +
+        `Pi only lets a tool call launch workers with its permission checks, so this starts a director turn${ctx.model ? ` on ${ctx.model.provider}/${ctx.model.id}` : ""}, billed as usual. ` +
+        "Eligible queued workers then start, within the current slots, budget and permissions.",
+        { signal: lifetime.signal });
+      if (!confirmed) return "Not reconnected. Nothing was sent; the queue is unchanged.";
+      const late = done();
+      if (late) return late;
+    } finally { reconnecting = false; }
+    requested = true;
+    pi.sendMessage({
+      customType: "director_reconnect", display: true,
+      content: "The user asked to reconnect the task queue. Call director_task with action show exactly once, then end your turn. Queued work starts by itself: do not assign, queue or spawn it again.",
+    }, { triggerTurn: true });
+    return "Reconnecting: asked the director to open the task board.";
+  }
+  pi.on("agent_settled", () => {
+    if (requested && !executor) announce();
+    requested = false;
   });
 
   // Always go through Pi at actual dispatch, even after a long wait: current
@@ -123,28 +208,41 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
     const { callId, execute } = executor!;
     const name = ticket.owner;
     const args = ticket.resume ? { name, message } : { name, agent: ticket.agent, task: message };
-    pending = { callId, ticket, message, args: structuredClone(args), assignment, commit };
+    const cancel = new AbortController();
+    const current: NonNullable<typeof pending> = { callId, ticket, message, args: structuredClone(args), assignment, commit, cancel };
+    pending = current;
+    const withdrawn = new Promise<never>((_, reject) => cancel.signal.addEventListener("abort", () => reject(new ContextChanged()), { once: true }));
+    // Esc also dismisses a permission prompt that no director_task call waits for,
+    // such as one opened by a finished worker. That is not a refusal of the work.
+    const turn = context?.signal;
+    const interrupt = () => { if (!current.committed) interrupted(); };
+    turn?.addEventListener("abort", interrupt, { once: true });
     try {
-      const result = await execute(toolFor(ticket), args, { signal: lifetime.signal });
+      const signal = AbortSignal.any([lifetime.signal, cancel.signal]);
+      const result = await Promise.race([execute(toolFor(ticket), args, { signal }), withdrawn]);
       const details = result.result.details as { id?: string; error?: string } | undefined;
       if (result.isError || details?.id !== assignment.runId) {
         throw new Error(details?.error || result.result.content.map(c => c.type === "text" ? c.text : "").join(" ") || "Worker launch was not confirmed");
       }
-    } catch (error) {
-      if (pending.obsolete) throw new ContextChanged();
-      throw error;
-    } finally { pending = undefined; }
+    } finally {
+      turn?.removeEventListener("abort", interrupt);
+      if (pending === current) pending = undefined;
+    }
   }
 
   function scheduled(callId: string, tool: string, args: unknown) {
-    if (!pending || !callId.includes("/") || pending.callId !== callId.slice(0, callId.lastIndexOf("/"))) return;
-    if (pending.obsolete || closing) throw new Error("Director context changed");
+    if (!callId.includes("/")) return;
+    const parent = callId.slice(0, callId.lastIndexOf("/"));
+    if (stale.has(parent)) throw new Error("Director context changed");
+    if (pending?.callId !== parent) return;
+    if (closing) throw new Error("Director context changed");
     const { ticket, message, assignment } = pending;
     const gate = scheduler!.gate();
     if (gate) throw new Error(gate);
     if (toolFor(ticket) !== tool || !mode.allows(tool) || !isDeepStrictEqual(pending.args, args) ||
         workers.profile(ticket, message) !== ticket.profile) throw new Error("Assignment changed during authorization");
     pending.commit();
+    pending.committed = true;
     if (ticket.isolated) assignment.workspace = checkout(board!, parentId, ticket.id, assignment.runId, ticket.resume);
     else if (board!.needsParentRoot(ticket.id)) assignment.requireRoot = true;
     return assignment;
@@ -170,6 +268,7 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
       if (!mode.active() || !board) throw new Error(problem || "Director mode is off");
       if (problem && p.action !== "show") throw new Error(problem);
       signal?.throwIfAborted();
+      stale.delete(callId);
       executor = { callId, execute: ctx.executeTool.bind(ctx) };
       const tasks = board;
       const id = ["create", "brief", "show"].includes(p.action) ? undefined : required(p.id, "id");
@@ -314,8 +413,7 @@ export function registerDirector(pi: ExtensionAPI, workers: Omit<Workers, "launc
         }
       }
       recovering = false;
-      if (mode.active() && board.queue.length && !executor) ctx.ui.notify("Queue restored. The next director_task call reconnects Pi permission checks; ask the director to show the board.", "info");
-      mode.refresh();
+      announce();
       wake();
       return seen;
     },
