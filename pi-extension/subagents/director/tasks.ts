@@ -14,6 +14,7 @@ import { writeJsonAtomic } from "../state.ts";
 import type { Plan } from "./integration.ts";
 import { checkParent, git, requireClean, validateWorkspace, type Workspace } from "./worktree.ts";
 import type { Report } from "./reports.ts";
+import { ACTION_AFTER, WORK_AFTER, type Cause, type Wait } from "./stalls.ts";
 
 export type { Report } from "./reports.ts";
 
@@ -78,6 +79,8 @@ export interface Ticket {
   authorization?: string;
   /** Fingerprint of the agent profile the launch was authorized with. */
   profile: string;
+  /** Later tickets that started while this one only waited for files they also claim. See `reservedBy`. */
+  bypassed?: number;
 }
 
 interface Policy {
@@ -166,8 +169,9 @@ const hasOnly = (v: object, keys: string[]) => Object.keys(v).every((k) => keys.
 function isTicket(v: unknown): v is Ticket {
   return (
     isObject(v) &&
-    hasOnly(v, ["id", "owner", "agent", "reason", "replaceMissing", "resume", "profile", "authorization", "isolated"]) &&
+    hasOnly(v, ["id", "owner", "agent", "reason", "replaceMissing", "resume", "profile", "authorization", "isolated", "bypassed"]) &&
     (v.isolated === undefined || typeof v.isolated === "boolean") &&
+    (v.bypassed === undefined || (Number.isSafeInteger(v.bypassed) && (v.bypassed as number) > 0)) &&
     (v.authorization === undefined || isText(v.authorization)) &&
     [v.id, v.owner, v.agent, v.profile].every(isText) &&
     (v.reason === undefined || isText(v.reason)) &&
@@ -338,29 +342,96 @@ function dequeue(state: BoardState, id: string): Ticket {
   return ticket;
 }
 
-/** What currently keeps a task from starting. Other tasks can clear it, so it doesn't stop queueing. */
-function blockerOf(state: BoardState, task: Task, launch?: Partial<Ticket>): string | undefined {
-  const owner = launch?.owner;
-  const open = openDependencies(state, task);
-  const waiting = open.filter(id => latest(find(state, id))?.status === "verified");
-  if (waiting.length) return `${task.id} awaits integration of ${waiting.join(", ")}`;
-  if (open.length > 0) return `${task.id} is blocked by unverified ${open.join(", ")}`;
+/** The first steps that would make an unavailable dependency available. Other open dependencies may be behind it. */
+function dependencyCauses(state: BoardState, id: string, found = new Map<string, Cause>()): Map<string, Cause> {
+  const task = find(state, id);
+  const a = latest(task);
+  const add = (key: string, next: string, after = ACTION_AFTER) => { found.set(key, { key, next, after }); };
+  // A queued task has a wait of its own, with its own causes.
+  if (available(task) || ticketFor(state, id)) return found;
+  if (!a) {
+    const open = openDependencies(state, task);
+    if (open.length) for (const dep of open) dependencyCauses(state, dep, found);
+    else add(`assign:${id}`, `assign ${id}`);
+  } else if (a.status === "running") {
+    add(`run:${a.runId}`, `wait for ${a.owner} to finish ${id}, or check its pane`, WORK_AFTER);
+  } else if (a.status === "awaiting review") {
+    add(`review:${a.runId}`, `review ${id}, then verify or correct it`);
+  } else if (a.status === "verified") {
+    if (a.conflict) add(`conflict:${a.runId}`, `inspect ${id}'s integration problem, then integrate again or reopen and correct it`);
+    else add(`integrate:${a.runId}`, `user approval with /heswiredin integrate ${id} ${a.reviewed}`);
+  } else {
+    add(`correct:${a.runId}`, LOST_OUTCOMES.includes(a.outcome ?? "") ? `inspect ${id}, then assign it again` : `correct ${id}`);
+  }
+  return found;
+}
+
+/** Whether two tasks can't share the checkout, and the text for it. `other` is the one already running. */
+function fileConflict(task: Task, isolated: boolean | undefined, other: Task, otherIsolated: boolean | undefined): string | undefined {
+  if (isolated || otherIsolated) return;
+  // Without declared files a task may write anywhere, so it has the checkout
+  // to itself. Derived here, so boards saved before this rule follow it too.
+  const unscoped = [task, other].find((t) => t.files.length === 0);
+  if (unscoped) return `${task.id} can't share the checkout with running ${other.id}: ${unscoped.id} declares no files, so it may write anywhere`;
+  const shared = task.files.filter((f) => other.files.some((o) => overlaps(f, o)));
+  if (shared.length > 0) return `${task.id} overlaps files of running ${other.id}: ${shared.join(", ")}`;
+}
+
+/** Why running tasks keep this one from starting. `files` when it's only for the files. */
+function runningBlocker(state: BoardState, task: Task, launch?: Partial<Ticket>): (Wait & { files: boolean }) | undefined {
   for (const other of state.tasks) {
     const active = latest(other);
     if (other === task || active?.status !== "running") continue;
-    if (active.owner === owner) return `${owner} is still running ${other.id}`;
-    if (active.isolated || launch?.isolated) continue;
-    // Without declared files a task may write anywhere, so it has the checkout
-    // to itself. Derived here, so boards saved before this rule follow it too.
-    const unscoped = [task, other].find((t) => t.files.length === 0);
-    if (unscoped) return `${task.id} can't share the checkout with running ${other.id}: ${unscoped.id} declares no files, so it may write anywhere`;
-    const shared = task.files.filter((f) => other.files.some((o) => overlaps(f, o)));
-    if (shared.length > 0) return `${task.id} overlaps files of running ${other.id}: ${shared.join(", ")}`;
+    const same = active.owner === launch?.owner;
+    const text = same ? `${active.owner} is still running ${other.id}` : fileConflict(task, launch?.isolated, other, active.isolated);
+    if (!text) continue;
+    // One clock while others keep going first, whoever is running at the moment.
+    const passed = !same && launch?.bypassed;
+    const key = passed ? `bypassed:${launch.authorization ?? task.id}` : `run:${active.runId}`;
+    return { text, files: !same, causes: [{ key, next: `wait for ${active.owner} to finish ${other.id}, or check its pane`, after: WORK_AFTER }] };
   }
+}
+
+/** What currently keeps a task from starting. Other tasks can clear it, so it doesn't stop queueing. */
+function blockerOf(state: BoardState, task: Task, launch?: Partial<Ticket>): Wait | undefined {
+  const open = openDependencies(state, task);
+  if (open.length > 0) {
+    const waiting = open.filter(id => latest(find(state, id))?.status === "verified");
+    const causes = new Map<string, Cause>();
+    for (const id of open) dependencyCauses(state, id, causes);
+    return {
+      text: waiting.length ? `${task.id} awaits integration of ${waiting.join(", ")}` : `${task.id} is blocked by unverified ${open.join(", ")}`,
+      causes: [...causes.values()],
+    };
+  }
+  const running = runningBlocker(state, task, launch);
+  if (running) return running;
   // Verification is logical; availability is physical. Recheck at take(), not
   // only at enqueue, including ancestors hidden behind shared intermediates.
   const reused = launch?.isolated && !launch.replaceMissing && latest(task)?.workspace;
-  return prerequisiteBlocker(state, task, !!launch?.isolated, reused || undefined);
+  const text = prerequisiteBlocker(state, task, !!launch?.isolated, reused || undefined);
+  if (text) return { text, causes: [{ key: `checkout:${launch?.authorization ?? task.id}`, next: `resolve this, or cancel ${task.id}`, after: ACTION_AFTER }] };
+}
+
+/** Whether starting `later` makes `earlier` wait longer: files are all that `earlier` waits for, and they conflict. */
+function delays(state: BoardState, later: Ticket, earlier: Ticket): boolean {
+  const task = find(state, earlier.id);
+  return !!fileConflict(task, earlier.isolated, find(state, later.id), later.isolated) &&
+    openDependencies(state, task).length === 0 && !!runningBlocker(state, task, earlier)?.files;
+}
+
+/**
+ * Bounded fairness. Later tickets may start ahead of one that waits for files,
+ * but once a full set of slots (the limit) did so with conflicting files, the
+ * rest that conflict wait behind it. Everything else still starts, so disjoint
+ * work keeps its parallelism. Returns the earlier ticket.
+ */
+function reservedBy(state: BoardState, ticket: Ticket): Ticket | undefined {
+  const { limit } = state.policy ?? DEFAULT_POLICY;
+  for (const earlier of state.queue ?? []) {
+    if (earlier.id === ticket.id) return;
+    if ((earlier.bypassed ?? 0) >= limit && delays(state, ticket, earlier)) return earlier;
+  }
 }
 
 function prerequisites(state: BoardState, task: Task) {
@@ -454,7 +525,7 @@ function begin(state: BoardState, launch: Launch, runId: string): string {
     const previous = latest(task);
     if (!launch.replaceMissing && previous?.workspace && previous.owner === attempt.owner) attempt.workspace = previous.workspace;
   }
-  if (blocker) throw new Error(blocker);
+  if (blocker) throw new Error(blocker.text);
   task.attempts.push(attempt);
   return prompt;
 }
@@ -464,6 +535,8 @@ export class Board {
   private state: BoardState;
   /** The file's exact text for `state`. Undefined while there is no file. */
   private saved: string | undefined;
+  /** Set by the scheduler, which also knows about slots and holds. Task ID to why it's still queued. */
+  describeQueue?: () => ReadonlyMap<string, string>;
 
   /** Throws when the saved board can't be read or trusted, and leaves the file alone. */
   constructor(dir: string, workspace?: string) {
@@ -560,9 +633,23 @@ export class Board {
     });
   }
 
-  /** Why a task can't start right now: open dependencies, overlapping or undeclared files or, when queued, a busy owner. */
-  blocked(id: string, ticket = ticketFor(this.state, id)): string | undefined {
-    return blockerOf(this.state, find(this.state, id), ticket);
+  /**
+   * Why a task can't start right now: open dependencies, overlapping or
+   * undeclared files or, when queued, a busy owner or an earlier task whose turn
+   * it is. Pass a ticket to ask about a launch that isn't queued yet.
+   */
+  wait(id: string, ticket?: Ticket): Wait | undefined {
+    const queued = ticketFor(this.state, id);
+    const blocker = blockerOf(this.state, find(this.state, id), ticket ?? queued);
+    if (blocker || ticket || !queued) return blocker;
+    const first = reservedBy(this.state, queued);
+    // Its own wait has the causes.
+    return first && { text: `${id} waits behind ${first.id}, which needs the same files and was already passed ${first.bypassed} times`, causes: [] };
+  }
+
+  /** The text of `wait`. */
+  blocked(id: string, ticket?: Ticket): string | undefined {
+    return this.wait(id, ticket)?.text;
   }
 
   /** The exact prompt the ticket would start with, even while it's blocked. Changes nothing. */
@@ -573,6 +660,10 @@ export class Board {
   /** Start a queued task: its ticket is used up and the attempt recorded in one write. Returns the worker's brief. */
   take(id: string, runId: string, expected?: Ticket): string {
     return this.change(state => {
+      const position = state.queue?.findIndex(t => t.id === id) ?? -1;
+      for (const earlier of state.queue?.slice(0, Math.max(position, 0)) ?? []) {
+        if (delays(state, state.queue![position], earlier)) earlier.bypassed = (earlier.bypassed ?? 0) + 1;
+      }
       const ticket = dequeue(state, id);
       if (expected && !isDeepStrictEqual(expected, ticket)) throw new Error(`${id} authorization changed`);
       return begin(state, ticket, runId);
@@ -781,7 +872,8 @@ export class Board {
 
   /** The whole board, or one task with its attempt history. */
   show(id?: string): string {
-    if (id !== undefined) return this.detail(find(this.state, id));
+    const waits = this.state.queue?.length ? this.describeQueue?.() : undefined;
+    if (id !== undefined) return this.detail(find(this.state, id), waits);
     const lines = this.state.tasks.map((task) => {
       const attempt = latest(task);
       const open = openDependencies(this.state, task);
@@ -789,7 +881,7 @@ export class Board {
         attempt && `${attempt.owner}, run ${attempt.runId}`,
         attempt && workspaceNote(attempt),
         attempt?.reportIssue && `report ${attempt.reportIssue}`,
-        this.queueNote(task.id),
+        this.queueNote(task.id, waits),
         open.length > 0 && !ticketFor(this.state, task.id) && `waiting for ${open.join(", ")}`,
       ].filter(Boolean);
       return `${task.id} [${statusOf(this.state, task)}] ${task.title}${notes.length ? ` (${notes.join("; ")})` : ""}`;
@@ -848,15 +940,15 @@ export class Board {
     });
   }
 
-  private queueNote(id: string): string | undefined {
+  private queueNote(id: string, waits?: ReadonlyMap<string, string>): string | undefined {
     const index = this.state.queue?.findIndex((t) => t.id === id) ?? -1;
     if (index < 0) return;
     const { owner, agent } = this.state.queue![index]!;
-    return `queued #${index + 1} for ${owner} (${agent}${this.state.queue![index].isolated ? ", isolated" : ""}), ${this.blocked(id) ?? "can start"}`;
+    return `queued #${index + 1} for ${owner} (${agent}${this.state.queue![index].isolated ? ", isolated" : ""}), ${waits?.get(id) ?? this.blocked(id) ?? "can start"}`;
   }
 
-  private detail(task: Task): string {
-    const queued = this.queueNote(task.id);
+  private detail(task: Task, waits?: ReadonlyMap<string, string>): string {
+    const queued = this.queueNote(task.id, waits);
     const attempts = task.attempts.map((a, i) => {
       const lines = [`Attempt ${i + 1} [${a.status}] ${a.owner} (${a.agent}), run ${a.runId}`];
       if (a.isolated) lines.push(workspaceNote(a));

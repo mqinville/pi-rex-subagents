@@ -4,6 +4,7 @@ import type { Board, Ticket } from "./tasks.ts";
 import { reportInstructions } from "./reports.ts";
 import { UsageMeter } from "./usage.ts";
 import type { Assignment } from "./delivery.ts";
+import { ACTION_AFTER, Stalls, WORK_AFTER, explain, type Wait } from "./stalls.ts";
 
 export class ContextChanged extends Error {}
 
@@ -17,6 +18,23 @@ export interface Workers {
   /** Call commit synchronously after Pi's permission hooks, before touching Rex. */
   launch(ticket: Ticket, message: string, assignment: Assignment, commit: () => void): Promise<void>;
 }
+
+/** Replaced in tests. `now` is in ms and only compared with itself. */
+export interface Clock {
+  now(): number;
+  /** Returns a function that cancels it. */
+  after(ms: number, fn: () => void): () => void;
+}
+
+const CLOCK: Clock = {
+  // Not the wall clock, so changing the time can't make a wait look long.
+  now: () => performance.now(),
+  after(ms, fn) {
+    const timer = setTimeout(fn, ms);
+    timer.unref(); // never keeps pi running
+    return () => clearTimeout(timer);
+  },
+};
 
 export function prompt(board: Board, ticket: Ticket) {
   return `${board.preview(ticket)}\n\n${reportInstructions(ticket.id)}`;
@@ -37,13 +55,20 @@ export class Scheduler {
   private fault = "";
   private invalid?: { id: string; reason: string };
   private lastPause = "";
+  /** Task whose launch is waiting for permission or starting. */
+  private launching?: string;
+  private stalls = new Stalls();
+  private cancelTimer?: () => void;
 
   private board: Board;
   private dir: string;
   private workers: Workers;
+  private clock: Clock;
   private hooks: {
     disabled(): string | undefined;
     connected?(): boolean;
+    /** Why it isn't connected and what to do, if that's known. Only used while `connected` is false. */
+    disconnectedReason?(): string | undefined;
     expectedFiles?: ReadonlySet<string>;
     allows(tool: string): boolean;
     refresh(): void;
@@ -51,11 +76,13 @@ export class Scheduler {
     failed(message: string): void;
   };
 
-  constructor(board: Board, dir: string, workers: Workers, hooks: Scheduler["hooks"]) {
+  constructor(board: Board, dir: string, workers: Workers, hooks: Scheduler["hooks"], clock: Clock = CLOCK) {
     this.board = board;
     this.dir = dir;
     this.workers = workers;
     this.hooks = hooks;
+    this.clock = clock;
+    board.describeQueue = () => new Map([...this.waits(this.hold(this.usage()))].map(([id, wait]) => [id, explain(wait)]));
   }
 
   private usage() {
@@ -86,14 +113,87 @@ export class Scheduler {
     if (this.workers.occupied() >= this.board.policy.limit) return "no free slots; use director_task queue for project work";
   }
 
+  private disconnected() {
+    if (!this.board.queue.length || this.hooks.connected?.() !== false) return;
+    return this.hooks.disconnectedReason?.() || "restored; use director_task show to reconnect";
+  }
+
+  /** Dispatch is stopped by a decision or a fault that was already reported, not by the work. */
+  private hold(usage: ReturnType<UsageMeter["read"]>) {
+    const disabled = this.hooks.disabled();
+    return disabled && !this.unreconciled(disabled) ? disabled : this.pause(usage);
+  }
+
+  /** The task whose interrupted integration is why dispatch is disabled. */
+  private unreconciled(disabled = this.hooks.disabled()) {
+    const id = this.board.uncertain;
+    return id && disabled?.includes(id) ? { id, text: disabled } : undefined;
+  }
+
+  /** Why each queued task hasn't started, its own obstacles first. Without `hold`, what would keep it waiting after one. */
+  private waits(hold?: string): Map<string, Wait> {
+    const { limit } = this.board.policy;
+    const occupied = this.workers.occupied();
+    const names = this.workers.live().map(w => w.name);
+    const uncertain = this.unreconciled();
+    const disconnected = this.disconnected();
+    const shared = (): Wait => {
+      if (uncertain) return { text: uncertain.text, causes: [{ key: `reconcile:${uncertain.id}`, next: `reconcile ${uncertain.id} with /heswiredin integrate`, after: ACTION_AFTER }] };
+      if (hold) return { text: `dispatch is paused: ${hold}`, causes: [] };
+      if (disconnected) return { text: "dispatch is disconnected", causes: [{ key: "disconnected", next: `reconnect (${disconnected})`, after: ACTION_AFTER }] };
+      if (occupied >= limit) {
+        return {
+          text: `no free slot (${occupied}/${limit} in use${names.length ? `: ${names.join(", ")}` : ""})`,
+          // Any run that starts or ends is progress and makes this another cause.
+          causes: [{ key: `slots:${JSON.stringify([limit, names.sort(), this.board.running()])}`, next: "wait for a worker to finish, answer or close a parked one, or raise /heswiredin limit", after: WORK_AFTER }],
+        };
+      }
+      if (this.launching) return { text: `next after ${this.launching} is authorized and launched`, causes: [] };
+      return { text: "can start", causes: [] };
+    };
+    return new Map(this.board.queue.map(t => {
+      if (t.id === this.launching) return [t.id, { text: "being authorized and launched", causes: [] }];
+      const own = this.board.wait(t.id);
+      if (own) return [t.id, own];
+      if (this.workers.busy(t.owner)) {
+        return [t.id, { text: `${t.owner}'s previous process is still open`, causes: [{ key: `busy:${t.authorization ?? t.id}`, next: `wait for ${t.owner} to exit, or finish it in its pane`, after: WORK_AFTER }] }];
+      }
+      return [t.id, shared()];
+    }));
+  }
+
+  /** Announce what has waited too long, and look again when the next one is due. Asks no model and changes no work. */
+  private checkStalls() {
+    this.cancelTimer?.();
+    this.cancelTimer = undefined;
+    if (this.stopped) return;
+    const now = this.clock.now();
+    const held = !!this.hold(this.usage());
+    const due = this.stalls.update(now, this.waits(), held);
+    if (!held && this.stalls.deadline !== undefined) {
+      this.cancelTimer = this.clock.after(Math.max(0, this.stalls.deadline - now), () => {
+        this.cancelTimer = undefined;
+        // Pi may have replaced the session, or a checkout may be gone.
+        try {
+          this.checkStalls();
+          this.hooks.refresh();
+        } catch {}
+      });
+    }
+    if (due.length) {
+      try { this.hooks.warn(`Queue stalled. Nothing was stopped or approved.\n${due.join("\n")}`); } catch {}
+    }
+  }
+
   status(detail = false) {
     const u = this.usage();
     const { limit, budget } = this.board.policy;
-    const pause = this.hooks.disabled() || this.pause(u) || (this.board.queue.length && this.hooks.connected?.() === false ? "restored; use director_task show to reconnect" : "");
+    const pause = this.hooks.disabled() || this.pause(u) || this.disconnected();
+    const stalled = this.stalls.lines(this.clock.now());
     const price = `$${u.cost.toFixed(6)}${u.unknown ? " + unknown" : ""}`;
-    const summary = `${this.workers.occupied()}/${limit} slots · ${this.board.queue.length} queued · ${price}${budget ? ` / $${budget}` : ""}${pause ? ` · paused: ${pause}` : ""}`;
+    const summary = `${this.workers.occupied()}/${limit} slots · ${this.board.queue.length} queued · ${price}${budget ? ` / $${budget}` : ""}${pause ? ` · paused: ${pause}` : ""}${stalled.length ? ` · ${stalled.length} stalled` : ""}`;
     if (!detail) return summary;
-    return [summary, `Worker usage: input ${u.input} · output ${u.output} · cache read ${u.cacheRead} · cache write ${u.cacheWrite} · known ${price}`, ...u.lines].join("\n");
+    return [summary, `Worker usage: input ${u.input} · output ${u.output} · cache read ${u.cacheRead} · cache write ${u.cacheWrite} · known ${price}`, ...stalled.map(s => `Stalled: ${s}`), ...u.lines].join("\n");
   }
 
   control(input: string) {
@@ -135,6 +235,7 @@ export class Scheduler {
       this.board.take(ticket.id, runId, ticket);
       this.committing = true;
     };
+    this.launching = ticket.id;
     try {
       await this.workers.launch(ticket, message, { taskId: ticket.id, runId }, commit);
       if (!this.committing) throw new Error("Worker did not claim its assignment");
@@ -148,7 +249,7 @@ export class Scheduler {
       if (this.workers.busy(ticket.owner)) throw error;
       this.board.finish(runId, "launch failed", String(error));
       if (!this.stopped) this.hooks.failed(`${ticket.id} · ${ticket.owner} · launch failed: ${error}`);
-    } finally { this.committing = false; }
+    } finally { this.committing = false; this.launching = undefined; }
   }
 
   wake(): Promise<void> {
@@ -172,6 +273,7 @@ export class Scheduler {
             }
             await this.dispatch(ticket, message);
           }
+          this.checkStalls();
           if (this.stopped || this.hooks.disabled()) break;
           const reason = this.pause(this.usage()) ?? "";
           if (reason && reason !== this.lastPause) this.hooks.warn(`Dispatch paused: ${reason}`);
@@ -188,6 +290,9 @@ export class Scheduler {
 
   async stop() {
     this.stopped = true;
+    this.cancelTimer?.();
+    this.cancelTimer = undefined;
+    this.stalls.clear();
     // A permission dialog can depend on a later shutdown handler. Only wait
     // for a launch that has passed permission and may have a Rex pane.
     if (this.committing) await this.draining;
