@@ -13,7 +13,6 @@ import {
   writeFileSync,
   existsSync,
   mkdirSync,
-  copyFileSync,
   unlinkSync,
   realpathSync,
   statSync,
@@ -31,7 +30,6 @@ import {
   isRexAvailable,
   placedBlockIds,
   pruneOwnedBlocks,
-  readScreen,
   rexSetupHint,
   RexEventStream,
   spawnSubagentBlock,
@@ -51,13 +49,24 @@ import {
   type PersistedSubagent,
 } from "./state.ts";
 import { registerDirector } from "./director/index.ts";
-import type { Assignment, Receipt } from "./director/delivery.ts";
+import type { Assignment } from "./director/delivery.ts";
 import { git, validateOwnership, validateWorkspace, type Workspace } from "./director/worktree.ts";
+import { deliver } from "./lifecycle/delivery.ts";
+import {
+  collectResult,
+  discardSidecars,
+  formatElapsed,
+  interpretExitSidecar,
+  outcomeDetail,
+  recordOutcome,
+  resolveResultPresentation,
+  type RunPane,
+} from "./lifecycle/result.ts";
+import type { FailedSubagent, RunningSubagent, SubagentResult, WatchOutcome } from "./lifecycle/worker.ts";
 import { loadExtensionConfig } from "./config.ts";
 import {
   answerSummary,
   askingMarkerPath,
-  UNANSWERED,
   firstLine,
   formatAnswerForSubagent,
   formatAnswersForAgent,
@@ -93,26 +102,20 @@ import { interruptSubagent, requestStop, type InterruptDeps } from "./interrupt.
 
 import {
   countSessionEntryLines,
-  findLastAssistantMessage,
-  getNewEntries,
   readableNewEntries,
   getSessionId,
   markNameResumed,
   MAX_REGISTRY_TASK_LENGTH,
   readNameRegistry,
   readSubagentLoadout,
-  recordNameOutcome,
   registerName,
   resolveNameInRegistry,
   seedSubagentSessionFile,
-  summarizeSessionStats,
   writeSubagentLoadout,
-  type MessageEntry,
   type NameRegistry,
   type SessionStats,
   type SubagentLoadout,
   type NameRegistryEntry,
-  type SubagentOutcome,
 } from "./session.ts";
 import {
   type StatusSnapshot,
@@ -576,13 +579,6 @@ function loadAgentDefaults(agentName: string): AgentDefaults | null {
   return null;
 }
 
-function formatElapsed(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return `${m}m ${s}s`;
-}
-
 /** Compact token count: 850, 3.2k, 45k. */
 function formatTokens(n: number): string {
   return n < 1000 ? String(n) : n < 10000 ? `${(n / 1000).toFixed(1)}k` : `${Math.round(n / 1000)}k`;
@@ -934,133 +930,6 @@ function longToolCalls(running: RunningSubagent, now: number): InFlightToolCall[
   return findLongToolCalls(running.activity?.toolCalls, statusConfig.longToolSeconds, now);
 }
 
-function resolveResultPresentation(
-  result: Pick<
-    SubagentResult,
-    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage"
-  > & { status?: SubagentResult["status"] },
-  name: string,
-): string {
-  // Name is the persistent handle: the same name steers a running subagent or
-  // resumes a finished one, so follow-ups always reference it.
-  const sessionRef = `\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
-
-  if (result.status === "cancelled") {
-    return (
-      `Sub-agent "${name}" was cancelled after ${formatElapsed(result.elapsed)}: its pane was closed before it finished.\n\n` +
-      `${result.summary}${sessionRef}`
-    );
-  }
-  if (result.status === "lost") {
-    return (
-      `Sub-agent "${name}" was lost: its pane no longer exists and no exit was recorded ` +
-      `(for example after a Rex restart). Its session is kept and can be resumed by name.\n\n` +
-      `${result.summary}${sessionRef}`
-    );
-  }
-
-  if (result.errorMessage?.startsWith(UNANSWERED)) {
-    return `Sub-agent "${name}" failed after ${formatElapsed(result.elapsed)}: its session was closed before its question was answered.\n\n${result.summary}${sessionRef}`;
-  }
-  if (result.errorMessage) {
-    // Auto-retry exhausted or other agent-loop error. The subagent did not
-    // produce a usable result — surface the underlying provider/network
-    // failure so the orchestrator can decide whether to retry, resume, or
-    // change approach instead of silently treating the run as completed.
-    return (
-      `Sub-agent "${name}" failed after ${formatElapsed(result.elapsed)} ` +
-      `(provider/agent error — auto-retry exhausted).\n\n` +
-      `Error: ${result.errorMessage}\n\n` +
-      `The subagent did not produce a result. You can retry by spawning a new ` +
-      `subagent or resume the session with subagent_message.${sessionRef}`
-    );
-  }
-
-  return result.exitCode !== 0
-    ? `Sub-agent "${name}" failed (exit code ${result.exitCode}).\n\n${result.summary}${sessionRef}`
-    : `Sub-agent "${name}" completed (${formatElapsed(result.elapsed)}).\n\n${result.summary}${sessionRef}`;
-}
-
-/**
- * Result from running a single subagent.
- */
-interface SubagentResult {
-  name: string;
-  task: string;
-  summary: string;
-  sessionFile?: string;
-  /** Canonical session header id, used for follow-ups via subagent_message. */
-  sessionId?: string;
-  claudeSessionId?: string;
-  exitCode: number;
-  elapsed: number;
-  error?: string;
-  /** Provider/agent error message when auto-retry exhausted (overload, rate limit, etc.). */
-  errorMessage?: string;
-  /** Aggregate usage/model/tool stats parsed from the completed session file. */
-  stats?: SessionStats;
-  /** How the run ended. */
-  status?: "completed" | "failed" | "cancelled" | "lost";
-}
-
-/**
- * State for a launched (but not yet completed) subagent.
- */
-interface RunningSubagent {
-  id: string;
-  director?: Assignment;
-  name: string;
-  task: string;
-  agent?: string;
-  /** Full Rex block ID of the subagent's pane. */
-  blockId: string;
-  /** Floating layer (or tiled layer) the block was created in. Informational. */
-  layerId?: string | null;
-  startTime: number;
-  sessionFile: string;
-  launchScriptFile?: string;
-  /** Sidecar the launch script writes the exit code to. */
-  exitCodeFile?: string;
-  /** Sidecar holding the launch script's PID. */
-  pidFile?: string;
-  /** Resumed runs: session entries that existed before the resume. */
-  entryCountBefore?: number;
-  resumedSessionId?: string;
-  /** Called by the view watcher when the pane disappears from every window. */
-  onClosedByHand?: () => void;
-  missingSince?: number;
-  activityFile?: string;
-  activity?: SubagentActivityState;
-  activityRead?: {
-    ok: boolean;
-    reason?: "missing" | "invalid" | "wrong-id";
-    error?: string;
-  };
-  abortController?: AbortController;
-  cli?: string;
-  sentinelFile?: string;
-  statusState: SubagentStatusState;
-  /**
-   * When true, status transitions (stalled/recovered) do not wake the parent
-   * session via a steer message. The widget still updates locally. Used for
-   * long-running agents where the user drives the conversation in the
-   * subagent's pane (e.g. planner).
-   */
-  interactive: boolean;
-  /** When this module last delivered an ask_question from it (not persisted). */
-  askedAt?: number;
-  /** Id of that question. */
-  askId?: string;
-  /** Calls in flight that the parent was already alerted about (`toolCallKey`). */
-  reportedToolCalls?: Set<string>;
-  /** Artifact dir of the session that spawned it, which holds its name registry. */
-  registryDir?: string;
-  /** Where it accepts messages (inbox.ts). Absent: launched before that existed, or Claude Code. */
-  inbox?: string;
-  /** The last message being sent to it: messages to one run go out in call order. */
-  sending?: Promise<unknown>;
-}
-
 /** All currently running subagents, keyed by id. */
 const runningSubagents = new Map<string, RunningSubagent>();
 
@@ -1069,13 +938,6 @@ const runningSubagents = new Map<string, RunningSubagent>();
  * read them; /subagents-clear closes them. They count as finished: they never
  * block their parent from exiting.
  */
-interface FailedSubagent {
-  name: string;
-  agent?: string;
-  blockId: string;
-  reason: string;
-  finishedAt: number;
-}
 const failedSubagents = new Map<string, FailedSubagent>();
 
 // When this extension is loaded inside a subagent that itself spawns children
@@ -2503,27 +2365,6 @@ async function launchSubagent(
   return running;
 }
 
-const CLAUDE_SESSIONS_DIR = join(
-  process.env.HOME ?? "/tmp",
-  ".pi", "agent", "sessions", "claude-code",
-);
-
-function copyClaudeSession(sentinelFile: string): string | null {
-  try {
-    const transcriptFile = sentinelFile + ".transcript";
-    if (!existsSync(transcriptFile)) return null;
-    const transcriptPath = readFileSync(transcriptFile, "utf-8").trim();
-    if (!transcriptPath || !existsSync(transcriptPath)) return null;
-    mkdirSync(CLAUDE_SESSIONS_DIR, { recursive: true });
-    const filename = transcriptPath.split("/").pop() ?? `claude-${Date.now()}.jsonl`;
-    const dest = join(CLAUDE_SESSIONS_DIR, filename);
-    copyFileSync(transcriptPath, dest);
-    return filename;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Detect an `ask_question` signal from a still-running subagent and notify the
  * orchestrator without ending the subagent. Each subagent has its own
@@ -2952,15 +2793,6 @@ function reaskInterruptedPickersUnsafe(pi: ExtensionAPI): void {
 
 // ── Exit detection ──
 
-/** How a watched subagent ended (before its result is assembled). */
-type WatchOutcome =
-  | { kind: "exited"; exitCode: number }
-  | { kind: "sentinel" }
-  | { kind: "closed" }
-  | { kind: "lost" }
-  | { kind: "cancelled" }
-  | { kind: "detached" };
-
 function sleepUnlessAborted(ms: number, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolveSleep) => {
     if (signal.aborted) return resolveSleep(false);
@@ -3064,78 +2896,6 @@ async function waitForOutcome(running: RunningSubagent, signal: AbortSignal): Pr
   }
 }
 
-/** Keep the error sidecar recoverable until the run is retired. */
-function readErrorSidecar(sessionFile: string): string | null {
-  const exitFile = `${sessionFile}.exit`;
-  try {
-    if (!existsSync(exitFile)) return null;
-    const data = JSON.parse(readFileSync(exitFile, "utf-8"));
-    return interpretExitSidecar(data).errorMessage ?? null;
-  } catch {
-    return "Could not read worker error record";
-  }
-}
-
-/**
- * Interpret an `.exit` sidecar payload (written by the error path in
- * subagent-done.ts). Clean completions write no sidecar.
- *
- * Note: ask_question itself does NOT write a `.exit` sidecar — it keeps the session
- * open and signals the parent via a separate `.ask` file (see deliverPendingQuestion).
- * Only quitting before the answer does (UNANSWERED).
- */
-function interpretExitSidecar(data: any): { reason: "done" | "error"; exitCode: number; errorMessage?: string } {
-  if (data?.type === "error") {
-    const errorMessage =
-      typeof data.errorMessage === "string" && data.errorMessage.trim() !== ""
-        ? data.errorMessage
-        : "Subagent exited with stopReason=error (no errorMessage in sidecar).";
-    return { reason: "error", exitCode: 1, errorMessage };
-  }
-  return { reason: "done", exitCode: 0 };
-}
-
-function piSummary(sessionFile: string, entryCountBefore?: number): { text?: string; error?: string } {
-  if (!existsSync(sessionFile)) return {};
-  try {
-    const entries = getNewEntries(sessionFile, entryCountBefore ?? 0);
-    const last = entries.findLast((e): e is MessageEntry =>
-      e.type === "message" && (e as MessageEntry).message?.role === "assistant")?.message;
-    const error = last?.stopReason === "error" || last?.stopReason === "aborted"
-      ? last.errorMessage || `Worker turn ended with ${last.stopReason}` : undefined;
-    return { text: findLastAssistantMessage(entries) ?? undefined, error };
-  } catch {
-    return {};
-  }
-}
-
-/**
- * Write how a run ended into its spawner's name registry, so subagent_status
- * can report it after a reload or restart. Only the run that owns the entry
- * writes (see recordNameOutcome).
- */
-function recordOutcome(running: RunningSubagent, outcome: SubagentOutcome, detail?: string): void {
-  if (!running.registryDir) return;
-  recordNameOutcome(
-    running.registryDir,
-    running.name,
-    { runId: running.id, sessionFile: running.sessionFile },
-    outcome,
-    detail,
-    Date.now(),
-  );
-}
-
-function outcomeDetail(result: SubagentResult): string | undefined {
-  if (result.status === "completed") return undefined;
-  if (result.status === "cancelled") return "its pane was closed before it finished";
-  if (result.status === "lost") return "its pane disappeared and no exit was recorded";
-  if (result.errorMessage?.startsWith(UNANSWERED)) return result.errorMessage;
-  if (result.errorMessage) return `provider/agent error: ${result.errorMessage}`;
-  if (result.error) return result.error;
-  return `exit code ${result.exitCode}`;
-}
-
 /**
  * Turn an outcome into a result and record it. Success closes the pane; a
  * failure keeps it open (tracked in failedSubagents) so the user can read it;
@@ -3143,7 +2903,7 @@ function outcomeDetail(result: SubagentResult): string | undefined {
  * A director run is retired by complete(), once its process is gone.
  */
 async function finishSubagent(running: RunningSubagent, outcome: WatchOutcome, signal?: AbortSignal): Promise<SubagentResult> {
-  const result = await assembleResult(running, outcome);
+  const result = await collectResult(running, outcome, paneOf(running));
   if (running.director) {
     // Closing the pane ends the process, but not instantly, and the close may have failed.
     const sig = signal ?? new AbortController().signal;
@@ -3154,101 +2914,21 @@ async function finishSubagent(running: RunningSubagent, outcome: WatchOutcome, s
   return result;
 }
 
-async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): Promise<SubagentResult> {
-  const { name, task, startTime, sessionFile } = running;
-  const elapsed = Math.floor((Date.now() - startTime) / 1000);
+/** The pane of an ended run, as its result decides about it. */
+function paneOf(running: RunningSubagent): RunPane {
   // Normally set by session_start / the spawn; fall back so a pane is never left behind.
   const gctx = groupContext ?? (process.env.REX_BLOCK ? getGroupContext(groupSessionId ?? "unknown-session") : null);
-  const closePane = async () => {
-    if (!gctx) return;
-    try {
-      await closeSubagentBlock(gctx, running.blockId);
-    } catch {}
-  };
-
-  if (outcome.kind === "cancelled" || outcome.kind === "closed" || outcome.kind === "lost") {
-    if (outcome.kind === "cancelled") await closePane();
-    else if (gctx) forgetSubagentBlock(gctx, running.blockId);
-    const partial = running.cli === "claude" ? null : piSummary(sessionFile, running.entryCountBefore).text;
-    const status = outcome.kind === "lost" ? "lost" : "cancelled";
-    return {
-      name,
-      task,
-      summary: partial ? `Last message before it stopped:\n\n${partial}` : "No result was produced.",
-      exitCode: 1,
-      elapsed,
-      error: status,
-      status,
-      sessionFile,
-      ...(running.resumedSessionId ? { sessionId: running.resumedSessionId } : {}),
-    };
-  }
-
-  if (running.cli === "claude") {
-    let summary = "";
-    if (running.sentinelFile) {
-      try {
-        summary = readFileSync(running.sentinelFile, "utf-8").trim();
-      } catch {}
-    }
-    if (!summary) {
-      try {
-        summary = (await readScreen(running.blockId, 200)).trimEnd();
-      } catch {}
-    }
-    const exitCode = outcome.kind === "exited" ? outcome.exitCode : 0;
-    if (!summary) {
-      summary = exitCode !== 0 ? `Claude Code exited with code ${exitCode}` : "Claude Code exited without output";
-    }
-    let claudeSessionId: string | null = null;
-    if (running.sentinelFile) {
-      claudeSessionId = copyClaudeSession(running.sentinelFile);
-    }
-    const failed = exitCode !== 0;
-    if (failed) markFailed(running, `exit code ${exitCode}`);
-    else await closePane();
-    return {
-      name, task, summary, exitCode, elapsed,
-      status: failed ? "failed" : "completed",
-      ...(claudeSessionId ? { claudeSessionId } : {}),
-    };
-  }
-
-  const exitCode = outcome.kind === "exited" ? outcome.exitCode : 0;
-  const output = piSummary(sessionFile, running.entryCountBefore);
-  const errorMessage = readErrorSidecar(sessionFile) ?? output.error ??
-    (running.director && existsSync(askingMarkerPath(sessionFile)) ? UNANSWERED : undefined);
-  const unanswered = !!errorMessage?.startsWith(UNANSWERED);
-  const fallback = errorMessage
-    ? `Subagent error: ${errorMessage}`
-    : exitCode !== 0
-      ? running.entryCountBefore !== undefined
-        ? `Resumed session exited with code ${exitCode}`
-        : `Sub-agent exited with code ${exitCode}`
-      : running.entryCountBefore !== undefined
-        ? "Resumed session exited without new output"
-        : "Sub-agent exited without output";
-  const summary = unanswered
-    ? `${errorMessage}${output.text ? `\n\nLast message before it stopped:\n\n${output.text}` : ""}`
-    : output.text ?? fallback;
-  const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
-  const subagentSessionId = running.resumedSessionId ?? (existsSync(sessionFile) ? getSessionId(sessionFile) : null);
-
-  const failed = exitCode !== 0 || !!errorMessage;
-  if (failed) markFailed(running, unanswered ? "unanswered question" : errorMessage ? "provider/agent error" : `exit code ${exitCode}`);
-  else await closePane();
-
   return {
-    name,
-    task,
-    summary,
-    sessionFile,
-    ...(subagentSessionId ? { sessionId: subagentSessionId } : {}),
-    exitCode: errorMessage && exitCode === 0 ? 1 : exitCode,
-    elapsed,
-    status: failed ? "failed" : "completed",
-    ...(errorMessage ? { errorMessage } : {}),
-    ...(stats ? { stats } : {}),
+    async close() {
+      if (!gctx) return;
+      try {
+        await closeSubagentBlock(gctx, running.blockId);
+      } catch {}
+    },
+    forget() {
+      if (gctx) forgetSubagentBlock(gctx, running.blockId);
+    },
+    keep: (reason) => markFailed(running, reason),
   };
 }
 
@@ -3382,67 +3062,26 @@ function persistSessionState(): void {
 
 const directors = new WeakMap<ExtensionAPI, ReturnType<typeof registerDirector>>();
 
-/** Commit the result before retiring the running record, even when Pi is busy. */
+/** Hand over a finished run's result, unless another completion already did. */
 function complete(pi: ExtensionAPI, running: RunningSubagent, result: SubagentResult, triggerTurn: boolean) {
   if (running.director && runningSubagents.get(running.id) !== running) return;
   try {
     if (running.inbox) finishInbox(pi, running.inbox, running);
   } catch {} // never at the cost of the result
-  const director = directors.get(pi);
-  let receipt: Receipt | undefined;
-  if (running.director && director) {
-    receipt = { ...result, ...running.director, agent: running.agent, status: result.status ?? "failed" };
-    director.settle(receipt);
-    retire(running, result);
-  }
-  director?.wake();
-  updateWidget();
-  if (receipt) director!.notify(receipt, triggerTurn);
-  else deliverResult(pi, running, result, { triggerTurn });
+  deliver(pi, running, result, {
+    director: directors.get(pi),
+    retire: () => retire(running, result),
+    retired: updateWidget,
+    parentSessionId: () => latestCtx?.sessionManager.getSessionId(),
+    triggerTurn,
+  });
 }
 
 function retire(running: RunningSubagent, result: SubagentResult) {
   recordOutcome(running, result.status ?? "failed", outcomeDetail(result));
   runningSubagents.delete(running.id);
   persistSessionState();
-  if (running.sentinelFile && result.claudeSessionId) {
-    try { unlinkSync(running.sentinelFile); } catch {}
-    try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
-  }
-  if (result.errorMessage) {
-    try { unlinkSync(`${running.sessionFile}.exit`); } catch {}
-  }
-}
-
-function deliverResult(
-  pi: ExtensionAPI,
-  running: Pick<RunningSubagent, "name" | "task" | "agent">,
-  result: SubagentResult,
-  opts: { triggerTurn: boolean },
-): void {
-  const presentation = resolveResultPresentation(result, running.name);
-  pi.sendMessage(
-    {
-      customType: "subagent_result",
-      content: presentation,
-      display: true,
-      details: {
-        name: running.name,
-        task: running.task,
-        agent: running.agent,
-        parentSessionId: latestCtx?.sessionManager.getSessionId(),
-        exitCode: result.exitCode,
-        elapsed: result.elapsed,
-        status: result.status,
-        sessionFile: result.sessionFile,
-        ...(result.sessionId ? { sessionId: result.sessionId } : {}),
-        ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-        ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
-        ...(result.stats ? { stats: result.stats } : {}),
-      },
-    },
-    { triggerTurn: opts.triggerTurn, deliverAs: "steer" },
-  );
+  discardSidecars(running, result);
 }
 
 /** Start watching a running subagent in the background and deliver its result once. */
