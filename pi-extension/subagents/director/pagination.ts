@@ -72,14 +72,17 @@ export class Pages {
     if (scope !== USAGE && scope !== (view.id ?? "board")) {
       throw new Error(`This cursor continues ${scope === "board" ? "the board; omit id" : `${scope}; pass id ${scope}`}.`);
     }
-    if (scope === USAGE && digest(this.#usage) !== version) this.#usage = view.usage;
-    const text = scope === USAGE ? this.#usage : view.body;
+    // The usage being paged, or after a reload the current one if it's still the same.
+    const usage = digest(this.#usage) === version ? this.#usage : view.usage;
+    const text = scope === USAGE ? usage : view.body;
     if (digest(text) !== version) {
       throw new Error(`${scope === USAGE ? "Worker usage" : scope === "board" ? "The board" : scope} changed since that page. Discard the pages read so far. ${again}.`);
     }
     const offset = Number(position);
     if (!isPageStart(text, offset)) throw new Error(`Invalid cursor: no page starts at ${position}. ${again}.`);
-    return scope === USAGE ? this.#usagePage(offset) : this.#tasks(view, offset);
+    if (scope !== USAGE) return this.#tasks(view, offset);
+    this.#usage = usage; // only now: a refused cursor must not end a read in progress
+    return this.#usagePage(offset);
   }
 
   #tasks({ id, body, heading, summary, usage }: View, offset: number): string {

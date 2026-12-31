@@ -119,6 +119,20 @@ describe("pages", () => {
     assert.throws(() => new Pages().show({ ...v, usage: "other" }, next!.cursor), /Worker usage changed.*Discard/);
   });
 
+  it("keeps the usage being paged when another usage cursor is refused", () => {
+    const pages = new Pages();
+    const v = view("b".repeat(PAGE), "old ".repeat(8_000));
+    const { cursor } = parse(pages.show(v)).next!;
+    const now = { ...v, usage: "new ".repeat(8_000) };
+    const current = parse(new Pages().show(now)).next!.cursor.split(":")[2];
+    assert.throws(() => pages.show(now, `usage:0:${"0".repeat(16)}`), /Worker usage changed/);
+    // The right version of the current figures, but no page starts there.
+    assert.throws(() => pages.show(now, `usage:1:${current}`), /no page starts at/);
+    const first = parse(pages.show(now, cursor));
+    assert.equal(first.text, v.usage.slice(0, PAGE));
+    assert.equal(parse(pages.show(now, first.next!.cursor)).text, v.usage.slice(PAGE, PAGE * 2));
+  });
+
   it("rejects cursors that are malformed, forged, out of range or for another view", () => {
     const pages = new Pages();
     const v = view("b".repeat(25_000), "u", "T1");
