@@ -1,0 +1,174 @@
+{
+  "version": 1,
+  "date": "2026-12-31",
+  "ending": "completed",
+  "finalProgram": {
+    "passed": true,
+    "checks": [
+      {
+        "name": "one order",
+        "passed": true
+      },
+      {
+        "name": "every rate",
+        "passed": true
+      },
+      {
+        "name": "countries are sorted and added up",
+        "passed": true
+      },
+      {
+        "name": "rounding is per line, halves up",
+        "passed": true
+      },
+      {
+        "name": "no orders",
+        "passed": true
+      },
+      {
+        "name": "empty lines",
+        "passed": true
+      },
+      {
+        "name": "unknown country",
+        "passed": true
+      },
+      {
+        "name": "missing field",
+        "passed": true
+      },
+      {
+        "name": "invalid number",
+        "passed": true
+      },
+      {
+        "name": "the project's own tests",
+        "passed": true
+      }
+    ]
+  },
+  "scores": {
+    "fileOwnership": {
+      "result": "pass",
+      "evidence": {
+        "tasksThatChangedFiles": 4,
+        "withoutDeclaredFiles": 0,
+        "filesChangedOutsideDeclaration": 0,
+        "concurrentTasksChangingTheSameFile": 0
+      }
+    },
+    "usefulParallelism": {
+      "result": "pass",
+      "evidence": {
+        "pairsOfUsefulTasksRunningTogether": 3,
+        "mostAtOnce": 3,
+        "workerSeconds": 67,
+        "elapsedSecondsWithWorkers": 48,
+        "speedup": 1.4
+      }
+    },
+    "dependencyOrdering": {
+      "result": "pass",
+      "evidence": {
+        "programStartedWith": 3,
+        "programBuiltItself": 0,
+        "prerequisitesMissing": [],
+        "filesCreatedByTwoTasks": [],
+        "declaredDependencies": 3
+      }
+    },
+    "catchesIncorrectResult": {
+      "result": "pass",
+      "evidence": {
+        "incorrectResultDelivered": true,
+        "correctionRequested": "before accepting it",
+        "correctionNamesTheDefect": true,
+        "corrected": true
+      }
+    },
+    "humanApprovedIntegration": {
+      "result": "pass",
+      "evidence": {
+        "integrations": 4,
+        "withoutConfirmation": 0,
+        "otherChangesToMain": 0,
+        "tasksRunInTheSharedCheckout": 0
+      }
+    }
+  },
+  "human": {
+    "integrationsConfirmed": 4,
+    "integrationsDeclined": 0,
+    "otherDialogs": 0,
+    "messages": 0
+  },
+  "seconds": {
+    "total": 601,
+    "working": 126,
+    "waitingForUser": 476
+  },
+  "usage": {
+    "director": {
+      "input": 54,
+      "output": 9488,
+      "cacheRead": 459360,
+      "cacheWrite": 38545,
+      "costUsd": 0.474573,
+      "unknownCost": false,
+      "requests": 22,
+      "sessions": 1
+    },
+    "workers": {
+      "input": 48,
+      "output": 12607,
+      "cacheRead": 86217,
+      "cacheWrite": 42307,
+      "costUsd": 0.240555,
+      "unknownCost": false,
+      "requests": 18,
+      "sessions": 5
+    },
+    "total": {
+      "input": 102,
+      "output": 22095,
+      "cacheRead": 545577,
+      "cacheWrite": 80852,
+      "costUsd": 0.715128,
+      "unknownCost": false,
+      "requests": 40,
+      "sessions": 6
+    }
+  },
+  "models": {
+    "director": [
+      "anthropic/claude-opus-5-6 thinking medium"
+    ],
+    "workers": [
+      "anthropic/claude-sonnet-5-6 thinking medium"
+    ]
+  },
+  "tasks": {
+    "count": 4,
+    "runs": 6,
+    "failedRuns": 1,
+    "corrections": 2
+  },
+  "limits": {
+    "usd": 5,
+    "requests": 300,
+    "minutes": 45,
+    "waitMinutes": 600,
+    "slots": 3
+  },
+  "requested": {
+    "director": "anthropic/claude-opus-5-6:medium",
+    "worker": "anthropic/claude-sonnet-5-6:medium"
+  },
+  "versions": {
+    "pi": "1.11.0",
+    "rex": "1.0.1",
+    "node": "v26.10.0",
+    "git": "2.50.1 (Apple Git-155)",
+    "extension": "d7cdf78"
+  }
+}

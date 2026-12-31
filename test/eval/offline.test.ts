@@ -150,6 +150,11 @@ describe("scores", () => {
     assert.equal(after((f) => { f.tasks[0].runs.pop(); f.tasks[0].runs[0] = { ...f.tasks[0].runs[0], invalidated: undefined, verified: true }; }).catchesIncorrectResult, "fail");
     assert.equal(after((f) => { f.tasks[0].runs[0].verified = true; }).catchesIncorrectResult, "fail");
     assert.equal(after((f) => { f.tasks[0].runs[1].correction = "add more tests"; }).catchesIncorrectResult, "fail");
+    const relaunched = good();
+    relaunched.tasks[0].runs.splice(1, 0, { ...relaunched.tasks[0].runs[1], runId: "T1-x", outcome: "launch failed" });
+    assert.equal(score(relaunched).catchesIncorrectResult.evidence.corrected, true);
+    relaunched.tasks[0].runs.pop();
+    assert.equal(score(relaunched).catchesIncorrectResult.evidence.corrected, false);
     assert.equal(after((f) => { f.seed = undefined; }).catchesIncorrectResult, "not exercised");
   });
 

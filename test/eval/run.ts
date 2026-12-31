@@ -141,6 +141,7 @@ export class Evaluation {
   /** The director's pane. */
   pane!: string;
   private base!: string;
+  private extension!: string;
   private ending?: Ending;
   private began = 0;
   private waited = 0;
@@ -161,6 +162,7 @@ export class Evaluation {
   /** Everything up to the brief. Makes no model request. */
   async start(): Promise<void> {
     const { options, repo } = this;
+    this.extension = git(PACKAGE, "rev-parse", "--short", "HEAD") + (git(PACKAGE, "status", "--porcelain", "--untracked-files=no") ? " with local changes" : "");
     mkdirSync(repo);
     for (const [path, text] of Object.entries(BASE_FILES)) writeFileSync(join(repo, path), text);
     git(repo, "init", "-q", "-b", "main");
@@ -277,12 +279,20 @@ export class Evaluation {
     }
   }
 
+  /** Workers that run now, also those the director started without a task. */
+  private liveWorkers(): number {
+    const files = this.sessionFiles();
+    const ended = new Set(files.filter((f) => f.endsWith(".code")).map((f) => f.slice(0, -5)));
+    return files.filter((f) => f.endsWith(".pid") && !ended.has(f.slice(0, -4))).length;
+  }
+
   /** Give the brief and watch until the project is done or a limit is reached. */
   async run(signal?: AbortSignal): Promise<Ending> {
     const { options } = this;
     this.began = Date.now();
     let last = this.began;
     let settledSince = 0;
+    let restingSince = 0;
     let logged = "";
     await pasteAndSubmit(this.pane, `/heswiredin ${BRIEF}`);
 
@@ -299,7 +309,9 @@ export class Evaluation {
       const running = latest.filter((a) => a?.status === "running").length;
       const idle = events.findLast((e) => e.kind === "idle" || e.kind === "busy")?.kind === "idle";
       const asked = events.findLast((e) => e.kind === "prompt" || e.kind === "prompt-end")?.kind === "prompt";
-      const resting = idle && !running;
+      // A result takes a moment to reach the director, so a short rest means nothing.
+      restingSince = idle && !running && !this.liveWorkers() ? restingSince || now : 0;
+      const resting = restingSince > 0 && now - restingSince >= 3000;
       const done = tasks.length > 0 && !board.queue?.length && latest.every((a) => a?.status === "verified" && (!a.isolated || a.integrated));
       const waiting = asked || (resting && !done);
       if (waiting) this.waited += now - last;
@@ -454,7 +466,7 @@ export class Evaluation {
         count: facts.tasks.length,
         runs: runs.length,
         failedRuns: runs.filter((r) => r.outcome && r.outcome !== "completed").length,
-        corrections: runs.filter((r) => r.correction).length,
+        corrections: facts.tasks.flatMap((t) => t.runs.filter((r, i) => r.correction && t.runs[i - 1]?.outcome === "completed")).length,
       },
       limits: { usd: options.maxUsd, requests: options.maxRequests, minutes: options.maxMinutes, waitMinutes: options.maxWaitMinutes, slots: options.slots },
       requested: { director: options.director, worker: options.worker },
@@ -463,7 +475,7 @@ export class Evaluation {
         rex: rexJson(["whoami", "--json"]).rex_version,
         node: process.version,
         git: version("git", "--version").replace("git version ", ""),
-        extension: git(PACKAGE, "rev-parse", "--short", "HEAD") + (git(PACKAGE, "status", "--porcelain", "--untracked-files=no") ? " with local changes" : ""),
+        extension: this.extension,
       },
     };
   }

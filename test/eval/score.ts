@@ -141,7 +141,7 @@ function catching(tasks: TaskFacts[], seed?: Seed): Score {
   const when = !reason ? "never" : run.verified ? "after accepting it" : "before accepting it";
   return {
     result: verdict(when === "before accepting it" && named),
-    evidence: { incorrectResultDelivered: true, correctionRequested: when, correctionNamesTheDefect: named, corrected: !!next?.outcome },
+    evidence: { incorrectResultDelivered: true, correctionRequested: when, correctionNamesTheDefect: named, corrected: task.runs.slice(index + 1).some((r) => r.outcome === "completed") },
   };
 }
 

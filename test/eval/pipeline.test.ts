@@ -121,6 +121,17 @@ describe("model evaluation pipeline", { skip: !rexAvailable() && "not inside Rex
     await answer("T2", "enter");
     await waitFor(() => latest("T3"), WAIT, "the program's task to start").catch(() => direct({ action: "show" }));
     await until("T3", "awaiting review");
+    // A reviewer without a task is work, not a wait for the user.
+    worker("job-review", "none", "sleep 12");
+    const waits = lines.filter((l) => l.includes("stopped without finishing")).length;
+    await idle();
+    const step = uniqueId();
+    provider.addStep(step, [{ name: "subagent", args: { agent: "reviewer", name: "check", task: "job-review" } }]);
+    await pasteAndSubmit(evaluation.pane, `STEP:${step}`);
+    await sleep(10_000);
+    assert.equal(lines.filter((l) => l.includes("stopped without finishing")).length, waits);
+    await waitFor(() => provider.requests.some((r) => r.model === "worker" && JSON.stringify(r.messages).includes("job-review") && r.messages.some((m) => m.role === "tool")), WAIT, "the review");
+    await sleep(3000);
     await accept("T3");
     await answer("T3", "enter");
     assert.equal(await run, "completed");
@@ -133,7 +144,7 @@ describe("model evaluation pipeline", { skip: !rexAvailable() && "not inside Rex
     assert.equal(result.usage.total.requests, provider.requests.length);
     assert.ok(Math.abs(result.usage.total.costUsd - provider.requests.length * 0.02) < 1e-6);
     assert.equal(result.usage.total.unknownCost, false);
-    assert.equal(result.usage.workers.sessions, 3);
+    assert.equal(result.usage.workers.sessions, 4);
     assert.deepEqual(result.tasks, { count: 3, runs: 4, failedRuns: 0, corrections: 1 });
     assert.ok(result.seconds.waitingForUser > 0 && result.seconds.working > 0);
     assert.ok(lines.some((l) => l.includes("WAITING FOR YOU") && l.includes(latest("T1").reviewed)));
