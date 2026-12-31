@@ -8,10 +8,12 @@ import { createSubagentActivityRecorder } from "../pi-extension/subagents/activi
  * up and reading: the only kind the extension still types messages to. This
  * test process stands in for the launch script.
  */
-export function legacyWorker(id: string, dir = mkdtempSync(join(tmpdir(), "legacy-worker-"))) {
+export function legacyWorker(id: string, dir = mkdtempSync(join(tmpdir(), "legacy-worker-")), phase: "active" | "waiting" = "waiting") {
   const pidFile = join(dir, `${id}.pid`);
   writeFileSync(pidFile, String(process.pid));
   const activityFile = join(dir, `${id}.activity.json`);
-  createSubagentActivityRecorder({ runningChildId: id, activityFile }).agentEndWaiting();
+  const recorder = createSubagentActivityRecorder({ runningChildId: id, activityFile });
+  if (phase === "active") recorder.agentStart();
+  else recorder.agentEndWaiting();
   return { pidFile, launchScriptFile: basename(process.execPath), activityFile };
 }

@@ -9,7 +9,7 @@
  * Prints one JSON object. Times are ms.
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { CommsLab } from "../integration/fixtures/comms-lab.ts";
 import { sleep } from "../integration/harness.ts";
 
@@ -66,6 +66,39 @@ try {
     out.spawnToFirstRequest = summary(spawn);
     out.replyToResult = summary(exit);
     out.resumeToFirstRequest = summary(resume);
+  }
+
+  // What a warm worker would save: the same follow-up to a long conversation,
+  // once to a live idle worker and once by resuming it.
+  if (wants("long")) {
+    const big = "context ".repeat(30_000); // 240 KB a message
+    await lab.spawn("long", "lab-stay", "LONG-FIRST");
+    await lab.waitPhase("long", "waiting");
+    for (let i = 0; i < 8; i++) {
+      await lab.message("long", `LONG-FILL-${i}. ${big}`);
+      await lab.until(() => lab.provider.seen(`LONG-FILL-${i}.`)[0], "fill");
+      await lab.waitPhase("long", "waiting");
+      await sleep(100);
+    }
+    const { sessionFile, pidFile } = lab.running("long");
+    const warm: number[] = [], cold: number[] = [];
+    for (let i = 0; i < samples; i++) {
+      const t = Date.now();
+      await lab.message("long", `LONG-WARM-${i}.`);
+      warm.push((await lab.until(() => lab.provider.seen(`LONG-WARM-${i}.`)[0], "warm")).at - t);
+      await lab.waitPhase("long", "waiting");
+      await sleep(100);
+    }
+    out.longConversation = { transcriptMB: Number((statSync(sessionFile).size / 1e6).toFixed(1)), idleMB: total("long").rssMB };
+    execFileSync("/usr/bin/pkill", ["-TERM", "-P", readFileSync(pidFile, "utf8").trim()]);
+    await lab.waitResult("long");
+    for (let i = 0; i < samples; i++) {
+      const t = Date.now();
+      await lab.message("long", `LONG-COLD-${i}.`);
+      cold.push((await lab.until(() => lab.provider.seen(`LONG-COLD-${i}.`)[0], "cold")).at - t);
+      await lab.waitResult("long", i + 2);
+    }
+    Object.assign(out.longConversation as object, { warmToRequest: summary(warm), resumeToRequest: summary(cold) });
   }
 
   if (wants("idle")) {

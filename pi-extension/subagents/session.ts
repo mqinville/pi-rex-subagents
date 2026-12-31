@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
+import { INBOX_ENTRY } from "./inbox.ts";
 
 export interface SessionEntry {
   type: string;
@@ -42,7 +43,8 @@ function getForkContentLines(parentSessionFile: string): string[] {
   for (let i = lines.length - 1; i >= 0; i--) {
     try {
       const entry = JSON.parse(lines[i]);
-      if (entry.type === "message" && entry.message?.role === "user") {
+      // A parent's message is input too, though pi stores it as a custom message.
+      if ((entry.type === "message" && entry.message?.role === "user") || (entry.type === "custom_message" && entry.customType === INBOX_ENTRY)) {
         truncateAt = i;
         break;
       }

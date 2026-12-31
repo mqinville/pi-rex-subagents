@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { INBOX_ENTRY, listInbox } from "../../pi-extension/subagents/inbox.ts";
+import { INBOX_ENTRY, listInbox, postMessage } from "../../pi-extension/subagents/inbox.ts";
 import { CommsLab, type LabReply } from "./fixtures/comms-lab.ts";
 import { api, rexAvailable, sleep } from "./harness.ts";
 
@@ -41,7 +41,7 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
   const copies = (name: string, text: string) =>
     lab.transcript(name).split("\n").filter((l) => l.includes(INBOX_ENTRY) && l.includes(text)).length;
   const notes = (name: string) =>
-    lab.sent.filter((s) => s.message.customType === "subagent_status" && s.message.content.includes(`"${name}" ended without`)).map((s) => s.message);
+    lab.sent.filter((s) => s.message.customType === "subagent_status" && s.message.content.includes(`"${name}" ended, and`)).map((s) => s.message);
   const signal = (name: string, sig: string) => process.kill(lab.pi(name), sig);
   const type = (name: string, text: string) => {
     const block = lab.running(name).blockId;
@@ -117,6 +117,39 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     assert.deepEqual([copies("reload", "BEFORE-RELOAD"), copies("reload", "AFTER-RELOAD")], [1, 1]);
   });
 
+  it("the parent dies during a call and the worker finishes meanwhile: repeating it resumes nothing", async () => {
+    const { release } = await busy("gone");
+    void lab.message("gone", "GONE-1").catch(() => {});
+    await sleep(300);
+    await lab.unload();
+    release();
+    await lab.until(() => copies("gone", "GONE-1"), "the message to be read");
+    await sleep(1500);
+    await lab.load("startup");
+    await lab.waitResult("gone");
+    const retry = await lab.message("gone", "GONE-1");
+    assert.match(retry.text, /its last run read it and has ended since. It was NOT sent again/);
+    await sleep(1000);
+    assert.equal(lab.running("gone"), undefined);
+    assert.equal((await lab.message("gone", "GONE-1")).details.status, "started", "asked again on purpose");
+    await lab.waitResult("gone", 2);
+  });
+
+  it("the launch script looks dead (simulated) but pi lives: messages still reach it", async () => {
+    await idle("orphaned");
+    const { pidFile } = lab.running("orphaned");
+    const pi = lab.pi("orphaned");
+    // Really killing the script would make Rex close the pane, so only its PID record points to a dead process.
+    writeFileSync(`${pidFile}.saved`, readFileSync(pidFile));
+    writeFileSync(pidFile, "999999");
+    accepted(await lab.message("orphaned", "ORPHANED-1"));
+    await lab.until(() => copies("orphaned", "ORPHANED-1"), "the message");
+    writeFileSync(pidFile, readFileSync(`${pidFile}.saved`));
+    process.kill(pi, "SIGTERM");
+    await lab.waitResult("orphaned");
+    assert.deepEqual(notes("orphaned"), []);
+  });
+
   it("a worker killed before reading: the parent is told, and resuming with the message delivers it once", async () => {
     await busy("killed");
     accepted(await lab.message("killed", "KILLED-1"));
@@ -154,11 +187,11 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     await lab.until(() => lab.activity("stale")?.toolActive, "its tool");
     assert.notEqual(now.id, old.id);
 
-    const steer = lab.mod.__test__.steerSubagent;
-    assert.match((await steer({ ...old, registryDir: lab.artifacts }, "STALE-1")).error, /was not sent|NOT delivered/);
+    assert.match((await lab.mod.__test__.steerSubagent({ ...old, registryDir: lab.artifacts }, "STALE-1")).error, /that run is over/);
     // Even in the new run's inbox, the old address is refused by the process itself.
-    const misdirected = await steer({ ...old, inbox: now.inbox, pidFile: now.pidFile, launchScriptFile: now.launchScriptFile, exitCodeFile: now.exitCodeFile }, "STALE-2");
-    assert.match(misdirected.error, /not the run this was meant for/);
+    const address = { run: old.id, parent: lab.sessionId, session: now.sessionFile, task: null, workspace: null };
+    const misdirected = await postMessage(now.inbox, address, "STALE-2", { alive: () => true, sessionFile: now.sessionFile });
+    assert.deepEqual([misdirected.state, misdirected.reason], ["failed", "identity"]);
     writeFileSync(file("go-stale2"), "");
     await lab.waitResult("stale", 2);
     assert.equal(lab.provider.seen("STALE-1").length + lab.provider.seen("STALE-2").length, 0);
@@ -184,10 +217,11 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     await lab.spawn("asker", "lab-auto", "ASKER.");
     await lab.until(() => lab.sent.some((s) => s.message.customType === "subagent_question"), "the question");
     await lab.waitPhase("asker", "waiting");
-    const running = { ...lab.running("asker"), registryDir: lab.artifacts };
+    const running = lab.mod.__test__.runningSubagents.get(lab.running("asker").id);
+    const { id } = JSON.parse(readFileSync(`${running.sessionFile}.asking`, "utf8"));
     accepted(await lab.message("asker", "SQLite"));
-    const late = await lab.mod.__test__.steerSubagent(running, "Redis", undefined, { answer: true });
-    assert.match(late.error, /already answered|finished|ended/);
+    const late = await lab.mod.__test__.steerSubagent(running, "Redis", undefined, { answer: id });
+    assert.match(late.error, /already answered|finished|ended|over/);
     await lab.waitResult("asker");
     assert.equal(lab.provider.seen("Redis").length, 0);
     assert.equal(copies("asker", "SQLite"), 1);
@@ -214,6 +248,22 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     accepted(await lab.message("parked", "PARKED-2"));
     await lab.waitResult("parked");
     assert.match(lab.provider.seen("PARKED-2")[0].text, /PARKED-1[\s\S]*PARKED-2/);
+  });
+
+  it("a stopped worker stays stopped when it is reloaded in its pane, with its messages", async () => {
+    await busy("reloaded", "lab-stay");
+    accepted(await lab.message("reloaded", "RELOADED-1"));
+    assert.equal((await lab.tool("subagent_interrupt", { name: "reloaded" })).details.status, "interrupted");
+    await sleep(500);
+    const block = lab.running("reloaded").blockId;
+    type("reloaded", "/reload");
+    await sleep(300);
+    execFileSync("rex", ["send-key", "-s", block, "-b", block, "enter"]);
+    await sleep(3000);
+    assert.equal(lab.provider.seen("RELOADED-1").length, 0);
+    accepted(await lab.message("reloaded", "RELOADED-2"));
+    const request = await lab.until(() => lab.provider.seen("RELOADED-2")[0], "both messages");
+    assert.match(request.text, /RELOADED-1[\s\S]*RELOADED-2/);
   });
 
   it("a message during compaction waits for it", async () => {
@@ -269,6 +319,10 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     signal("veteran", "SIGKILL");
     await sleep(1000);
     assert.match((await lab.message("veteran", "TO-A-DEAD-PANE")).text, /Nothing was sent|resumed/);
+  });
+
+  it("none of this showed the user a warning", () => {
+    assert.deepEqual(lab.notices, []);
   });
 
   it("message files are only readable by this user, and gone with the run", async () => {

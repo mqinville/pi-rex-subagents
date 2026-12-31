@@ -595,6 +595,15 @@ describe("session.ts", () => {
       assert.equal(entries.some((entry) => entry.type === "session" && entry.parentSession !== parentFile), false);
       assert.equal(entries.some((entry) => entry.type === "message"), false);
     });
+
+    it("forks before the parent's message that triggered it, keeping the turns before that", () => {
+      const steer = { type: "custom_message", id: "steer-1", customType: "pi-subagent.message", content: "delegate this", display: true, details: { id: "m1" } };
+      const parentFile = createSessionFile(dir, [SESSION_HEADER, USER_MSG, ASSISTANT_MSG, steer]);
+      const childFile = join(dir, "fork-steered.jsonl");
+      seedSubagentSessionFile({ mode: "fork", parentSessionFile: parentFile, childSessionFile: childFile, childCwd: "/tmp" });
+      const entries = readFileSync(childFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      assert.deepEqual(entries.map((entry) => entry.type), ["session", "message", "message"]);
+    });
   });
 
   describe("mergeNewEntries", () => {
@@ -2366,11 +2375,13 @@ describe("subagent interruption", () => {
     }
   });
 
-  it("steers a running subagent by pasting into its pane (newlines kept)", async () => {
+  it("steers a running subagent by pasting into its pane (newlines kept)", async (t) => {
     const testApi = (subagentsModule as any).__test__;
     let sentBlock = "";
     let sentText = "";
     const running = makeRunning(legacyWorker("a1"));
+    testApi.runningSubagents.set("a1", running);
+    t.after(() => testApi.runningSubagents.clear());
 
     const result = await testApi.steerSubagent(running, "do this\nthen that", async (blockId: string, text: string) => {
       sentBlock = blockId;
@@ -2384,9 +2395,11 @@ describe("subagent interruption", () => {
     assert.equal(sentText, "\n\ndo this\nthen that");
   });
 
-  it("returns an explicit error when steering delivery fails", async () => {
+  it("returns an explicit error when steering delivery fails", async (t) => {
     const testApi = (subagentsModule as any).__test__;
     const running = makeRunning(legacyWorker("a1"));
+    testApi.runningSubagents.set("a1", running);
+    t.after(() => testApi.runningSubagents.clear());
 
     const result = await testApi.steerSubagent(running, "hi", async () => {
       throw new Error("rex paste failed");
@@ -2420,7 +2433,7 @@ describe("subagent interruption", () => {
 
     const originalNow = Date.now;
     try {
-      runningMap.set("a1", makeRunning({ ...legacyWorker("a1"), cli: "claude", statusState: activeState }));
+      runningMap.set("a1", makeRunning({ ...legacyWorker("a1", undefined, "active"), statusState: activeState }));
       Date.now = () => 20_000;
       const result = await testApi.handleSubagentSteer(
         { name: "Worker", message: "keep going\nand also this" },
@@ -2478,7 +2491,7 @@ describe("subagent interruption", () => {
 
     const originalNow = Date.now;
     try {
-      runningMap.set("a1", makeRunning({ ...legacyWorker("a1"), cli: "claude", statusState: activeState }));
+      runningMap.set("a1", makeRunning({ ...legacyWorker("a1", undefined, "active"), statusState: activeState }));
       Date.now = () => 20_000;
       const result = await testApi.handleSubagentSteer({ name: "Worker", message: "go" }, async () => {
         throw new Error("rex paste failed");

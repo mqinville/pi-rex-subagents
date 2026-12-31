@@ -21,11 +21,12 @@
  * This file holds the protocol and the parent's side; inbox-worker.ts connects
  * the worker's side to pi.
  */
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 
 export const INBOX_VERSION = 1;
@@ -56,8 +57,8 @@ export interface InboxMessage extends InboxAddress {
   createdAt: number;
   /** Process the parent saw serving the inbox, if it was up yet. */
   instance?: string;
-  /** Only valid as the answer to an open `ask_question`. */
-  answer?: true;
+  /** Only valid as the answer to this question (id of an open `ask_question`). */
+  answer?: string;
   text: string;
 }
 
@@ -74,14 +75,51 @@ export interface InboxFile {
 
 const NAME = /^(\d{6})-([0-9a-f-]{36})\.(?:(new|accepted|read|withdrawn)|refused-([a-z]+))$/;
 
-export const inboxDir = (artifactDir: string, runId: string) => join(artifactDir, "subagent-inbox", runId);
+const ROOT = "subagent-inbox";
 
-export function createInbox(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+export function inboxDir(artifactDir: string, runId: string): string {
+  if (!/^[\w-]+$/.test(runId)) throw new Error(`Unusable run id: ${runId}`);
+  return join(artifactDir, ROOT, runId);
 }
 
-export const removeInbox = (dir: string): void => rmSync(dir, { recursive: true, force: true });
+/** Every run of this parent that still has an inbox. */
+export function inboxRuns(artifactDir: string): string[] {
+  const root = join(artifactDir, ROOT);
+  if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return []; // also not through a symlink
+  return readdirSync(root).filter((run) => /^[\w-]+$/.test(run));
+}
+
+/** What the parent needs to settle a run's messages later, even if it forgot the run. */
+export interface InboxRun {
+  name: string;
+  sessionFile: string;
+  exitCodeFile: string;
+  pidFile: string;
+  launchScriptFile: string;
+}
+
+export function createInbox(dir: string, run?: InboxRun): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  if (run) writeFileSync(join(dir, "run.json"), JSON.stringify(run), { mode: 0o600 });
+}
+
+export function readRun(dir: string): InboxRun | null {
+  try {
+    const run = JSON.parse(readFileSync(join(dir, "run.json"), "utf8"));
+    const fields = ["name", "sessionFile", "exitCodeFile", "pidFile", "launchScriptFile"];
+    return fields.every((k) => typeof run?.[k] === "string" && run[k]) ? run : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Remove a run's inbox, and never anything that isn't one. */
+export function removeInbox(dir: string): void {
+  const root = dirname(dir);
+  if (basename(root) !== ROOT || !lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return;
+  rmSync(dir, { recursive: true, force: true });
+}
 
 /** Every message of a run, oldest first. Throws if the inbox can't be read. */
 export function listInbox(dir: string): InboxFile[] {
@@ -114,12 +152,22 @@ export function readMessage(dir: string, file: string): InboxMessage | null {
     const text = (v: unknown) => typeof v === "string" && v.length > 0;
     if (!m || m.v !== INBOX_VERSION || ![m.id, m.run, m.parent, m.session, m.text].every(text) ||
         ![m.task, m.workspace].every((v) => v === null || text(v)) || !Number.isFinite(m.createdAt) ||
-        (m.instance !== undefined && !text(m.instance)) || (m.answer !== undefined && m.answer !== true) ||
+        (m.instance !== undefined && !text(m.instance)) || (m.answer !== undefined && !text(m.answer)) ||
         Buffer.byteLength(m.text) > MAX_MESSAGE_BYTES) return null;
     return m;
   } catch {
     return null;
   }
+}
+
+/** A message's content, wherever its file has moved to since it was listed. */
+function contentOf(dir: string, m: InboxFile): InboxMessage | null {
+  for (let file: string | undefined = m.file, i = 0; file && i < 5; i++) {
+    const message = readMessage(dir, file);
+    if (message) return message;
+    file = listInbox(dir).find((f) => f.id === m.id)?.file;
+  }
+  return null;
 }
 
 // ── The worker's announcement ──
@@ -133,6 +181,45 @@ export function readHello(dir: string): { instance: string } | null {
     return hello?.v === INBOX_VERSION && typeof hello.instance === "string" ? hello : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Whether the process serving this inbox still runs. It is pi itself: the
+ * launch script around it can die first. Undefined if none ever served it, null
+ * if the system can't tell. A reused PID has a different start time.
+ */
+export function servingProcessAlive(dir: string): boolean | null | undefined {
+  const hello = readHello(dir);
+  if (!hello) return undefined;
+  const [pid, started] = hello.instance.split("-").map(Number);
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+  }
+  try {
+    const out = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C" },
+    });
+    const at = Date.parse(out);
+    return Number.isFinite(at) ? Math.abs(at - started) < 5000 : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Let a stopped worker continue with the messages it already has. */
+const wakeWorker = (dir: string) => writeFileSync(join(dir, "wake"), "", { mode: 0o600 });
+
+/** True once per wakeWorker(). */
+export function takeWake(dir: string): boolean {
+  try {
+    unlinkSync(join(dir, "wake"));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -191,59 +278,72 @@ const REASONS: Record<string, string> = {
   answered: "its question was already answered",
   malformed: "it could not read the message",
   duplicate: "it already had a message with this id",
-  rejected: "pi did not take it into the conversation",
+  rejected: "it accepted the message, but pi has not taken it into the conversation",
   unresponsive: "it is running but did not accept it in time, so the message was withdrawn. It may be suspended or busy; look at its pane",
   withdrawn: "it was withdrawn before the worker accepted it",
-  full: `it has ${MAX_PENDING} unread messages already`,
+  full: `it has ${MAX_PENDING} unread messages already and must read those first`,
   large: `it is longer than ${MAX_MESSAGE_BYTES / 1024} KB`,
 };
 
 export const failureText = (reason: string | undefined) => REASONS[reason ?? ""] ?? reason ?? "unknown reason";
 
 /**
- * Whether the message with this id is in a transcript; null if that can't be
- * told. Only a complete entry counts, and a partial one (left by a crash, maybe
- * cut before the id) leaves it open.
+ * Ids of the messages in a transcript; null if it can't be read. `torn` if it
+ * holds a partial message, left by a crash and maybe cut before the id: then an
+ * id that is missing proves nothing.
  */
-export function inTranscript(sessionFile: string, id: string): boolean | null {
+export function transcriptMessages(sessionFile: string): { ids: Set<string>; torn: boolean } | null {
   let content: string;
   try {
     content = readFileSync(sessionFile, "utf8");
   } catch {
     return null;
   }
+  const ids = new Set<string>();
   let torn = false;
   for (const line of content.split("\n")) {
-    if (!line.includes(id) && !line.startsWith(`{"type":"custom_message","customType":"${INBOX_ENTRY}"`)) continue;
+    if (!line.includes(`"customType":"${INBOX_ENTRY}"`)) continue; // quoted in text, it would be escaped
     try {
-      const entry = JSON.parse(line);
-      if (entry.type === "custom_message" && entry.customType === INBOX_ENTRY && entry.details?.id === id) return true;
+      ids.add(JSON.parse(line).details.id);
     } catch {
       torn = true;
     }
   }
-  return torn ? null : false;
+  return { ids, torn };
 }
 
-/** What became of a message, from files alone. Changes nothing. */
-export function messageState(dir: string, id: string, probe: WorkerProbe): Delivery {
+type Transcript = ReturnType<typeof transcriptMessages>;
+
+/** Whether a message is in the conversation, or null if that can't be told. */
+const isRead = (transcript: Transcript, id: string): boolean | null =>
+  transcript?.ids.has(id) ? true : !transcript || transcript.torn ? null : false;
+
+/**
+ * What became of a message, from files alone. Changes nothing: a message that
+ * is still `.new` counts as queued until someone withdraws it, whatever became
+ * of the worker. `transcript` looks there even if a live worker's file says enough.
+ */
+export function messageState(dir: string, id: string, probe: WorkerProbe, transcript?: Transcript): Delivery {
   // Liveness first: a process that ends in between has written its transcript by then.
   const alive = probe.alive();
   let found: InboxFile | undefined;
   try {
     found = listInbox(dir).find((m) => m.id === id);
   } catch {}
-  if (found?.state === "read") return { id, state: "read" };
-  if (found?.state === "withdrawn") return { id, state: "failed", reason: "withdrawn" };
+  const at = (state: Delivery["state"], reason?: string): Delivery => ({ id, state, ...(reason ? { reason } : {}) });
+  if (found?.state === "read") return at("read");
+  if (found?.state === "new") return at("queued");
+  if (found?.state === "withdrawn") return at("failed", "withdrawn");
+  // These two follow an acceptance, so pi may have had the message.
   const handedOver = found?.reason === "ended" || found?.reason === "rejected";
-  if (found?.state === "refused" && !(handedOver && inTranscript(probe.sessionFile, id))) return { id, state: "failed", reason: found.reason };
-  if (found?.state === "new" && alive !== false) return { id, state: "queued" };
-  const read = inTranscript(probe.sessionFile, id);
-  if (read) return { id, state: "read" };
-  if (found?.state === "new") return { id, state: "failed", reason: "ended" };
-  if (found?.state === "accepted" && alive !== false) return { id, state: "accepted" };
-  if (found && read === false) return { id, state: "failed", reason: "ended" };
-  return { id, state: "uncertain", reason: found ? "its transcript cannot be read" : "its inbox record is gone" };
+  if (found?.state === "refused" && !handedOver) return at("failed", found.reason);
+  if (found?.state === "accepted" && alive !== false && transcript === undefined) return at("accepted");
+  const read = isRead(transcript === undefined ? transcriptMessages(probe.sessionFile) : transcript, id);
+  if (read) return at("read");
+  if (found?.state === "accepted" && alive !== false) return at("accepted");
+  if (found?.reason === "rejected" && alive !== false) return at("uncertain", "rejected");
+  if (found?.reason === "ended" || (found && read === false)) return at("failed", found.reason ?? "ended");
+  return at("uncertain", found ? "its transcript cannot be read" : "its inbox record is gone");
 }
 
 /** Take back a message. If the worker was faster, says what it did with it instead. */
@@ -254,7 +354,7 @@ export function withdrawMessage(dir: string, id: string, reason: string, probe: 
 }
 
 export interface PostOptions {
-  answer?: boolean;
+  answer?: string;
   /** Whether a call that sent this id ever got its outcome. Default: yes. */
   reported?: (id: string) => boolean;
   /** How long a worker that is up may take to accept. */
@@ -276,25 +376,34 @@ export async function postMessage(
 
   // The same text again, while the first is unread or was never reported back
   // (the call was aborted, or this parent restarted), is that same message.
+  const reported = opts.reported ?? (() => true);
   for (const m of files.toReversed()) {
     if (m.state === "withdrawn" || m.state === "refused") continue;
-    if (m.state === "read" && (opts.reported?.(m.id) ?? true)) continue;
-    const earlier = readMessage(dir, m.file);
-    if (earlier?.text !== text || !!earlier.answer !== !!opts.answer) continue;
-    const state = messageState(dir, m.id, probe);
-    if (state.state !== "failed") return { ...state, repeated: true };
+    const earlier = contentOf(dir, m);
+    if (earlier?.text !== text || earlier.answer !== opts.answer) continue;
+    const now = messageState(dir, m.id, probe, transcriptMessages(probe.sessionFile) ?? undefined);
+    if (now.state === "failed" || (now.state === "read" && reported(m.id))) continue;
+    if (now.state !== "read") wakeWorker(dir); // it may have been stopped with this message unread
+    return { ...now, repeated: true };
   }
 
   if (inboxClosed(dir)) return none("closing");
   if (probe.alive() === false) return none("exited");
   const settled = files.filter((m) => m.state !== "new" && m.state !== "accepted");
-  if (files.length - settled.length >= MAX_PENDING) return none("full");
-  for (const m of settled.slice(0, -MAX_SETTLED)) unlinkSync(join(dir, m.file));
+  if (files.length - settled.length >= MAX_PENDING) {
+    wakeWorker(dir);
+    return none("full");
+  }
+  for (const m of settled.slice(0, -MAX_SETTLED)) {
+    // The end of the run still has to report these.
+    if (m.reason === "ended" || m.reason === "rejected" || (m.state === "read" && !reported(m.id))) continue;
+    rmSync(join(dir, m.file), { force: true });
+  }
 
   const id = randomUUID();
   const seen = readHello(dir)?.instance;
   const message: InboxMessage = {
-    v: INBOX_VERSION, id, createdAt: Date.now(), ...to, ...(seen ? { instance: seen } : {}), ...(opts.answer ? { answer: true } : {}), text,
+    v: INBOX_VERSION, id, createdAt: Date.now(), ...to, ...(seen ? { instance: seen } : {}), ...(opts.answer ? { answer: opts.answer } : {}), text,
   };
   const tmp = join(dir, `${id}.tmp`);
   writeFileSync(tmp, JSON.stringify(message), { mode: 0o600 });
@@ -308,7 +417,7 @@ export async function postMessage(
     // Read before looking at the file: whatever is still new after these is never taken.
     const closed = inboxClosed(dir);
     const gone = wait >= 100 && probe.alive() === false;
-    const now = messageState(dir, id, { ...probe, alive: () => (gone ? false : true) });
+    const now = messageState(dir, id, { ...probe, alive: () => true });
     if (now.state !== "queued") return now;
     if (closed || gone) return withdrawMessage(dir, id, closed ? "closing" : "exited", probe);
     if (!up && readHello(dir)) {
@@ -325,22 +434,38 @@ export interface Unread {
   state: "failed" | "uncertain";
 }
 
-/** A run is over: take back what it never accepted, and list what it never read. */
+/**
+ * A run is over: take back what it never accepted, and list what it never read.
+ * Gives the same list when repeated, so a report that got lost can be made again.
+ */
 export function settleInbox(dir: string, probe: WorkerProbe): Unread[] {
+  const dead = probe.alive() === false;
+  const transcript = transcriptMessages(probe.sessionFile);
   let files: InboxFile[];
   try {
+    for (const m of listInbox(dir)) if (m.state === "new") moveMessage(dir, m, "refused-ended");
     files = listInbox(dir);
   } catch {
     return [];
   }
   return files.flatMap((m): Unread[] => {
-    // A refusal at the end follows an acceptance that was reported; others were reported themselves.
-    if (m.state !== "new" && m.state !== "accepted" && !(m.state === "refused" && (m.reason === "ended" || m.reason === "rejected"))) return [];
-    const text = readMessage(dir, m.file)?.text ?? "";
-    const { state } = m.state === "new" ? withdrawMessage(dir, m.id, "ended", probe) : messageState(dir, m.id, probe);
-    if (state === "read") return [];
-    return [{ id: m.id, text, state: state === "failed" ? "failed" : "uncertain" }];
+    if (m.state !== "accepted" && m.reason !== "ended" && m.reason !== "rejected") return [];
+    const { state } = messageState(dir, m.id, { ...probe, alive: () => !dead }, transcript);
+    if (state === "read") {
+      if (dead) moveMessage(dir, m, "read");
+      return [];
+    }
+    return [{ id: m.id, text: contentOf(dir, m)?.text ?? "", state: state === "failed" ? "failed" : "uncertain" }];
   });
+}
+
+/** The message with this text that a run read although its sender never learned so. */
+export function unreportedRead(dir: string, text: string, reported: (id: string) => boolean): string | undefined {
+  try {
+    return listInbox(dir).findLast((m) => m.state === "read" && contentOf(dir, m)?.text === text && !reported(m.id))?.id;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Messages waiting to be accepted or read. */

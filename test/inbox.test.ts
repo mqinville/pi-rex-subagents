@@ -3,17 +3,17 @@
  * the parent's steering on top. Failures are injected where one side stops:
  * before accepting, after accepting, and while the transcript is written.
  */
-import { describe, it, test, type TestContext } from "node:test";
+import { afterEach, describe, it, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
-  appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  createInbox, INBOX_ENTRY, inTranscript, listInbox, MAX_MESSAGE_BYTES, MAX_PENDING, messageState, moveMessage, pendingCount,
-  postMessage, processInstance, readMessage, settleInbox, withdrawMessage, type InboxAddress, type PostOptions,
+  createInbox, INBOX_ENTRY, inboxDir, listInbox, MAX_MESSAGE_BYTES, MAX_PENDING, messageState, moveMessage, pendingCount,
+  postMessage, processInstance, readMessage, removeInbox, servingProcessAlive, settleInbox, transcriptMessages, withdrawMessage, type InboxAddress, type PostOptions,
 } from "../pi-extension/subagents/inbox.ts";
 import { InboxWorker } from "../pi-extension/subagents/inbox-worker.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
@@ -43,7 +43,7 @@ function setup(t: TestContext, over: Partial<InboxAddress> = {}) {
   };
   const s = {
     root, dir, me, session, entries, persist,
-    idle: true, alive: true as boolean | null, awaiting: false, answered: 0, aborted: false, file: session,
+    idle: true, alive: true as boolean | null, question: undefined as string | undefined, answered: 0, aborted: false, file: session,
     /** Texts pi was given, each with whether it started a turn. */
     sent: [] as Array<{ text: string; turn: boolean }>,
     rejects: false,
@@ -65,7 +65,7 @@ function setup(t: TestContext, over: Partial<InboxAddress> = {}) {
           persist({ type: "custom_message", ...m });
           if (o.triggerTurn) s.idle = false;
         },
-      } as any, dir, me, { awaitingAnswer: () => s.awaiting, accepted: () => { s.awaiting = false; s.answered++; }, rejected: () => { s.rejected++; } });
+      } as any, dir, me, { question: () => s.question, accepted: () => { s.question = undefined; s.answered++; }, rejected: () => { s.rejected++; } });
       s.workers.push(worker);
       worker.start(s.ctx, reason);
       return worker;
@@ -98,6 +98,14 @@ function idleWorker(t: TestContext, over?: Partial<InboxAddress>) {
   worker.settled(false);
   return { s, worker };
 }
+
+/** Make it the current run of its id, as launching it does. */
+function register<T extends { id: string }>(running: T): T {
+  parentApi.runningSubagents.set(running.id, running);
+  return running;
+}
+
+afterEach(() => parentApi.runningSubagents.clear());
 
 describe("delivery", () => {
   it("is accepted by the worker, then read, as two separate facts", async (t) => {
@@ -167,7 +175,7 @@ describe("delivery", () => {
     const worker = s.serve();
     worker.runStarted();
     s.idle = false;
-    const running: any = { id: "r1", name: "w", inbox: s.dir, sessionFile: s.session, registryDir: "/artifacts/p1", ...legacyWorker("r1", s.root) };
+    const running: any = register({ id: "r1", name: "w", inbox: s.dir, sessionFile: s.session, registryDir: "/artifacts/p1", ...legacyWorker("r1", s.root) });
     const texts = Array.from({ length: 8 }, (_, i) => `step ${i}`);
     const results = await Promise.all(texts.map((text) => parentApi.steerSubagent(running, text)));
     assert.ok(results.every((r: any) => r.ok && r.delivery.state === "accepted"));
@@ -252,10 +260,13 @@ describe("refusals", () => {
 
   it("an answer is refused once the question was answered elsewhere", async (t) => {
     const { s } = idleWorker(t);
-    s.awaiting = true;
-    taken(await s.post("SQLite", { answer: true }));
+    s.question = "q1";
+    taken(await s.post("SQLite", { answer: "q1" }));
     assert.equal(s.answered, 1);
-    assert.equal((await s.post("Redis", { answer: true })).reason, "answered");
+    assert.equal((await s.post("Redis", { answer: "q1" })).reason, "answered");
+    s.question = "q2";
+    assert.equal((await s.post("Redis", { answer: "q1" })).reason, "answered", "an answer to an earlier question is not one to this");
+    assert.equal(s.question, "q2");
   });
 
   it("limits size and unread messages, and forgets old settled ones", async (t) => {
@@ -332,6 +343,50 @@ describe("retry and duplicates", () => {
     assert.equal((await s.post("deploy", { reported: (id) => reported.has(id) })).repeated, undefined);
   });
 
+  it("finds the first message even if the worker renames it at that moment", async (t) => {
+    const s = setup(t);
+    const { id } = await s.post("race");
+    // What the retry has listed is stale by the time it opens the file.
+    const [listed] = listInbox(s.dir);
+    moveMessage(s.dir, listed, "accepted");
+    const real = Array.prototype.toReversed;
+    Array.prototype.toReversed = function (this: any[]) {
+      return real.call(this).map((m: any) => (m?.id === id ? listed : m));
+    };
+    try {
+      const retry = await s.post("race");
+      assert.deepEqual([retry.id, retry.repeated], [id, true]);
+    } finally {
+      Array.prototype.toReversed = real;
+    }
+    assert.equal(listInbox(s.dir).length, 1);
+  });
+
+  it("a deliberate repeat is new even if the worker has not renamed the first one yet", async (t) => {
+    const s = setup(t);
+    const { id } = await s.post("again");
+    moveMessage(s.dir, listInbox(s.dir)[0], "accepted");
+    s.persist({ type: "custom_message", customType: INBOX_ENTRY, content: "again", details: { id } });
+    assert.notEqual((await s.post("again")).id, id);
+  });
+
+  it("does not forget old messages whose outcome was lost", async (t) => {
+    const s = setup(t);
+    const worker = s.serve();
+    worker.runStarted();
+    s.idle = false;
+    const read = async (text: string) => {
+      const sent = await s.post(text, { reported: (id) => id !== lost });
+      s.boundary(worker);
+      worker.reconcile();
+      return sent.id;
+    };
+    let lost = "";
+    lost = await read("important");
+    for (let i = 0; i < 60; i++) await read(`n${i}`);
+    assert.equal(await read("important"), lost);
+  });
+
   it("a duplicated message id is delivered once", async (t) => {
     const s = setup(t);
     const { id } = await s.post("once");
@@ -370,9 +425,9 @@ describe("retry and duplicates", () => {
     await pause(10);
     const now = Date.now;
     t.after(() => { Date.now = now; });
-    Date.now = () => now() + 11_000;
+    Date.now = () => now() + 61_000;
     worker.reconcile();
-    assert.deepEqual([s.state(id).state, s.state(id).reason], ["failed", "rejected"]);
+    assert.deepEqual([s.state(id).state, s.state(id).reason], ["uncertain", "rejected"], "pi might still take it");
     assert.equal(s.sent.length, 1);
     assert.equal(s.rejected, 1, "the worker gets to decide about its exit again");
   });
@@ -446,9 +501,27 @@ describe("shutdown, crashes and recovery", () => {
     }
     writeFileSync(s.session, `${line}\n`);
     assert.equal(s.state(id).state, "read");
-    assert.deepEqual(settleInbox(s.dir, s.probe), []);
     rmSync(s.session);
     assert.equal(s.state(id).state, "uncertain", "an unreadable transcript proves nothing");
+    writeFileSync(s.session, `${line}\n`);
+    assert.deepEqual(settleInbox(s.dir, s.probe), []);
+    assert.deepEqual(s.files(), ["read"]);
+  });
+
+  it("a dead launch script is not a dead worker, and a message is taken back before it is called undelivered", async (t) => {
+    const s = setup(t);
+    const { id } = await s.post("hm");
+    s.alive = false;
+    assert.equal(s.state(id).state, "queued", "it could still be accepted");
+    assert.equal(withdrawMessage(s.dir, id, "exited", s.probe).state, "failed");
+    s.serve();
+    assert.deepEqual(s.files(), ["withdrawn"]);
+
+    assert.equal(servingProcessAlive(s.dir), true);
+    writeFileSync(join(s.dir, "hello.json"), JSON.stringify({ v: 1, instance: `${process.pid}-1000` }));
+    assert.equal(servingProcessAlive(s.dir), false, "the PID was reused");
+    rmSync(join(s.dir, "hello.json"));
+    assert.equal(servingProcessAlive(s.dir), undefined);
   });
 
   it("a process that may still be running keeps its message unsettled", async (t) => {
@@ -479,7 +552,7 @@ describe("shutdown, crashes and recovery", () => {
     const s = setup(t);
     const id = randomUUID();
     s.persist({ type: "message", message: { role: "assistant", content: `about ${id}` } });
-    assert.equal(inTranscript(s.session, id), false);
+    assert.deepEqual(transcriptMessages(s.session), { ids: new Set(), torn: false });
   });
 });
 
@@ -513,6 +586,63 @@ describe("interrupts", () => {
     assert.deepEqual(s.texts(), ["new plan"]);
   });
 
+  it("a message accepted before the first turn does not undo stopping that turn", async (t) => {
+    const s = setup(t);
+    const worker = s.serve();
+    await s.post("early");
+    worker.runStarted();
+    s.idle = false;
+    worker.runEnded();
+    s.idle = true;
+    assert.equal(worker.settled(true), false);
+    await pause(1100);
+    assert.deepEqual(s.sent, []);
+  });
+
+  it("stays stopped across a /reload of the worker", async (t) => {
+    const s = setup(t);
+    const worker = s.serve();
+    worker.runStarted();
+    s.idle = false;
+    await s.post("parked");
+    s.persist({ type: "message", message: { role: "assistant", stopReason: "aborted" } });
+    worker.runEnded();
+    s.idle = true;
+    worker.settled(true);
+    worker.shutdown("reload");
+    s.serve("reload");
+    await pause(1100);
+    assert.deepEqual(s.sent, []);
+    taken(await s.post("go on"));
+    await pause(10);
+    assert.deepEqual(s.texts(), ["parked", "go on"]);
+  });
+
+  it("repeating a parked message, or sending to a full inbox, lets the worker continue", async (t) => {
+    const s = setup(t);
+    const worker = s.serve();
+    worker.runStarted();
+    s.idle = false;
+    const first = await s.post("continue");
+    worker.runEnded();
+    s.idle = true;
+    worker.settled(true);
+    const again = await s.post("continue");
+    assert.deepEqual([again.id, again.repeated], [first.id, true]);
+    await pause(1100);
+    assert.deepEqual(s.texts(), ["continue"], "once");
+
+    worker.runStarted();
+    s.idle = false;
+    for (let i = 0; i < MAX_PENDING; i++) await s.post(`m${i}`);
+    worker.runEnded();
+    s.idle = true;
+    worker.settled(true);
+    assert.equal((await s.post("one more")).reason, "full");
+    await pause(1100);
+    assert.equal(s.texts().length, 1 + MAX_PENDING);
+  });
+
   it("an aborted or failed turn does not take messages", async (t) => {
     const s = setup(t);
     const worker = s.serve();
@@ -533,8 +663,10 @@ describe("the worker extension (subagent-done.ts)", () => {
       for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
       Object.assign(process.env, saved);
     });
+    // This test may itself run inside a subagent: its identity and files are not ours.
+    for (const key of Object.keys(process.env)) if (key.startsWith("PI_SUBAGENT_")) delete process.env[key];
     Object.assign(process.env, {
-      PI_SUBAGENT_INBOX: s.dir, PI_SUBAGENT_ID: "r1", PI_SUBAGENT_PARENT: "p1", PI_SUBAGENT_SESSION: s.session, PI_SUBAGENT_AUTO_EXIT: "1",
+      PI_SUBAGENT_ACTIVITY_FILE: join(s.root, "activity.json"), PI_SUBAGENT_INBOX: s.dir, PI_SUBAGENT_ID: "r1", PI_SUBAGENT_PARENT: "p1", PI_SUBAGENT_SESSION: s.session, PI_SUBAGENT_AUTO_EXIT: "1",
     });
     const handlers = new Map<string, Function>();
     const tools = new Map<string, any>();
@@ -549,6 +681,7 @@ describe("the worker extension (subagent-done.ts)", () => {
       },
     };
     subagentDoneExtension(pi);
+    const reload = () => { subagentDoneExtension(pi); fire("session_start", { reason: "reload" }); };
     const ctx = { ...s.ctx, isIdle: () => s.idle, ui: { setStatus() {}, setWidget() {} }, shutdown: () => exits++ };
     const fire = (type: string, event: object = {}) => handlers.get(type)?.({ type, ...event }, ctx);
     t.after(() => fire("session_shutdown", { reason: "reload" }));
@@ -560,7 +693,7 @@ describe("the worker extension (subagent-done.ts)", () => {
       s.idle = true;
       return fire("agent_settled", { aborted });
     };
-    return { s, fire, settle, tools, exits: () => exits };
+    return { s, fire, settle, tools, reload, exits: () => exits };
   }
 
   it("takes messages at turn boundaries and exits once none are left", async (t) => {
@@ -592,10 +725,25 @@ describe("the worker extension (subagent-done.ts)", () => {
     assert.equal(w.exits(), 0);
     const now = Date.now;
     t.after(() => { Date.now = now; });
-    Date.now = () => now() + 11_000;
+    Date.now = () => now() + 61_000;
     await pause(1100);
     assert.equal(w.exits(), 1);
     assert.equal(w.s.state(id).reason, "rejected");
+  });
+
+  it("a question survives a /reload of the worker, and only its own answer ends it", async (t) => {
+    const w = load(t);
+    await w.tools.get("ask_question").execute("c", { question: "Which?" });
+    w.settle();
+    w.fire("session_shutdown", { reason: "reload" });
+    const marker = `${w.s.session}.asking`;
+    assert.ok(existsSync(marker), "the parent's picker stays open");
+    w.reload();
+    const { id } = JSON.parse(readFileSync(marker, "utf8"));
+    assert.equal(JSON.parse(readFileSync(join(w.s.root, "activity.json"), "utf8")).phase, "waiting");
+    assert.equal((await w.s.post("no", { answer: "x" })).reason, "answered");
+    taken(await w.s.post("this one", { answer: id }));
+    assert.ok(!existsSync(marker));
   });
 
   it("a failed run still exits, and gives the message back", async (t) => {
@@ -614,7 +762,9 @@ describe("the worker extension (subagent-done.ts)", () => {
     w.settle();
     assert.equal(w.exits(), 0, "still waiting for the answer");
     assert.ok(existsSync(`${w.s.session}.asking`));
-    await w.s.post("That one", { answer: true });
+    const { id } = JSON.parse(readFileSync(`${w.s.session}.asking`, "utf8"));
+    assert.equal((await w.s.post("Too late", { answer: "an earlier question" })).reason, "answered");
+    await w.s.post("That one", { answer: id });
     assert.ok(!existsSync(`${w.s.session}.asking`));
     await pause(10);
     assert.deepEqual(w.s.texts(), ["unrelated", "That one"]);
@@ -622,7 +772,7 @@ describe("the worker extension (subagent-done.ts)", () => {
 });
 
 describe("the parent's side", () => {
-  const running = (s: ReturnType<typeof setup>, over: object = {}): any => ({
+  const running = (s: ReturnType<typeof setup>, over: object = {}): any => register({
     id: "r1", name: "w", task: "", blockId: "block:1", startTime: 0, inbox: s.dir, sessionFile: s.session,
     registryDir: "/artifacts/p1", ...legacyWorker("r1", s.root), ...over,
   });
@@ -645,7 +795,7 @@ describe("the parent's side", () => {
     const s = setup(t);
     const old = running(s, { inbox: undefined });
     const code = join(s.root, "code");
-    const refused = async (over: object) => assert.match((await parentApi.steerSubagent({ ...old, ...over }, "hi", type)).error, /Nothing was sent/);
+    const refused = async (over: object) => assert.match((await parentApi.steerSubagent(register({ ...old, ...over }), "hi", type)).error, /Nothing was sent.*(cannot be confirmed|not reading input)/);
     await refused({ pidFile: undefined });
     await refused({ launchScriptFile: "/some/other/script.sh" }); // the PID was reused
     await refused({ activityFile: join(s.root, "missing") });
@@ -653,13 +803,14 @@ describe("the parent's side", () => {
     await refused({ exitCodeFile: code });
     assert.deepEqual(typed, []);
 
-    assert.deepEqual(await parentApi.steerSubagent(old, "hi", type), { ok: true });
+    assert.deepEqual(await parentApi.steerSubagent(register(old), "hi", type), { ok: true });
     await parentApi.steerSubagent(old, "!rm -rf /", type);
-    await parentApi.steerSubagent({ ...old, cli: "claude", activityFile: undefined }, "/quit", type);
+    await parentApi.steerSubagent(register({ ...old, cli: "claude", activityFile: undefined }), "/quit", type);
     assert.deepEqual(typed.map((x) => x.trim()), ["hi", "Message:\n!rm -rf /", "Message:\n/quit"]);
   });
 
   it("sends nothing once an isolated worker's checkout is not its own", async (t) => {
+    typed.length = 0;
     const s = setup(t);
     const repo = join(s.root, "repo");
     mkdirSync(repo);
@@ -674,9 +825,14 @@ describe("the parent's side", () => {
     git(workspace.path, "checkout", "--quiet", "-b", "oops");
     assert.equal((await parentApi.steerSubagent(run, "detach again")).delivery.state, "accepted", "a wrong branch can be corrected");
     for (const other of [{ owner: "x" }, { session: "p2" }, { task: "T2" }]) {
-      const r = await parentApi.steerSubagent({ ...run, director: { ...run.director, workspace: { ...workspace, ...other } } }, "go");
-      assert.match(r.error, /was not sent: Refused isolated workspace/);
+      const wrong = { ...run, director: { ...run.director, workspace: { ...workspace, ...other } } };
+      for (const inbox of [run.inbox, undefined]) { // typing to an older worker is checked just the same
+        const r = await parentApi.steerSubagent(register({ ...wrong, inbox }), "go", type);
+        assert.match(r.error, /was not sent: Refused isolated workspace/);
+      }
     }
+    register(run);
+    assert.deepEqual(typed, []);
     renameSync(workspace.path, `${workspace.path}-moved`);
     assert.match((await parentApi.steerSubagent(run, "go on")).error, /was not sent/);
     assert.equal(listInbox(s.dir).length, 2);
@@ -692,25 +848,133 @@ describe("the parent's side", () => {
     assert.match(parentApi.handleSubagentStatus({}, "/artifacts/p1").text, /1 message accepted but not read yet/);
   });
 
-  it("tells the parent about unread messages before the result, without a turn", async (t) => {
-    const s = setup(t);
-    s.serve().runStarted();
-    s.idle = false;
-    await s.post("never read");
+  /** A parent session whose transcript and artifacts survive "restarts", and a run of it that has ended. */
+  function endedRun(t: TestContext, id = "r1") {
+    const s = setup(t, { run: id });
+    const artifacts = join(s.root, "artifacts", "p1");
+    const dir = inboxDir(artifacts, id);
+    const pidFile = join(s.root, `${id}.pid`);
+    writeFileSync(pidFile, "999999");
+    const run = { name: "w", sessionFile: s.session, exitCodeFile: join(s.root, `${id}.code`), pidFile, launchScriptFile: "/x.sh" };
+    createInbox(dir, run);
+    s.dir = dir;
+    const entries: any[] = [];
     const sent: any[] = [];
-    const run = running(s, { pidFile: join(s.root, "gone.pid") });
-    writeFileSync(run.pidFile, "999999");
-    parentApi.reportUnread({ sendMessage: (m: any, o: any) => sent.push([m, o]) }, run);
-    assert.equal(sent.length, 1);
-    assert.match(sent[0][0].content, /"w" ended without reading a message.*\n• "never read": not delivered/);
-    assert.deepEqual(sent[0][1], { triggerTurn: false });
-    assert.ok(!existsSync(s.dir), "the inbox of a finished run is removed");
+    const flush = () => { for (const [m] of sent) entries.push({ type: "custom_message", ...m }); };
+    parentApi.setLatestCtx({ sessionManager: { getEntries: () => entries }, ui: { notify() {} } });
+    t.after(() => parentApi.setLatestCtx(null));
+    const pi = { sendMessage: (m: any, o: any) => sent.push([m, o]) };
+    const put = (n: number, state: string, text: string) => {
+      const mid = randomUUID();
+      writeFileSync(join(dir, `00000${n}-${mid}.${state}`), JSON.stringify({ v: 1, id: mid, createdAt: 1, ...s.me, text }));
+      return mid;
+    };
+    return { s, artifacts, dir, run, entries, sent, flush, pi, put, finish: () => parentApi.finishInbox(pi, dir, run), prune: () => parentApi.pruneInboxes(pi, artifacts) };
+  }
+
+  it("tells the parent about unread messages before the result, without a turn, until that is on record", (t) => {
+    const r = endedRun(t);
+    const ids = [r.put(1, "accepted", "never read"), r.put(2, "new", "never accepted")];
+    r.finish();
+    assert.equal(r.sent.length, 1);
+    assert.match(r.sent[0][0].content, /"w" ended.*2 messages.*\n• "never read": not delivered\n• "never accepted": not delivered/);
+    assert.deepEqual(r.sent[0][1], { triggerTurn: false });
+    assert.deepEqual(r.sent[0][0].details.undelivered.map((u: any) => u.id), ids);
+
+    // The parent crashed before the note was saved: the next one makes it again.
+    r.prune();
+    assert.equal(r.sent.length, 2);
+    r.flush();
+    r.prune();
+    assert.equal(r.sent.length, 2);
+    assert.ok(!existsSync(r.dir), "nothing in it is needed any more");
+  });
+
+  it("a finished run with nothing open leaves no inbox", (t) => {
+    const r = endedRun(t);
+    const id = r.put(1, "read", "done");
+    r.entries.push({ type: "message", message: { role: "toolResult", details: { messageId: id } } });
+    r.finish();
+    assert.ok(!existsSync(r.dir));
+    assert.deepEqual(r.sent, []);
+  });
+
+  it("remembers a message whose sender never learned that the ended run read it", (t) => {
+    const r = endedRun(t);
+    const id = r.put(1, "read", "deploy");
+    r.finish();
+    r.prune();
+    assert.equal(parentApi.lostOutcome(r.artifacts, r.s.session, "deploy"), id);
+    assert.equal(parentApi.lostOutcome(r.artifacts, r.s.session, "something else"), undefined);
+    assert.equal(parentApi.lostOutcome(r.artifacts, "/another.jsonl", "deploy"), undefined);
+    r.entries.push({ type: "message", message: { role: "toolResult", details: { messageId: id } } });
+    assert.equal(parentApi.lostOutcome(r.artifacts, r.s.session, "deploy"), undefined, "now it knows");
+    r.prune();
+    assert.ok(!existsSync(r.dir));
+  });
+
+  it("keeps the inbox of a process that still runs, although its run was given up", (t) => {
+    const r = endedRun(t);
+    writeFileSync(join(r.dir, "hello.json"), JSON.stringify({ v: 1, instance: processInstance() }));
+    r.prune();
+    assert.ok(existsSync(r.dir));
+    assert.deepEqual(r.sent, []);
+  });
+
+  it("only ever removes inboxes", (t) => {
+    const s = setup(t);
+    removeInbox(s.dir); // not below subagent-inbox/
+    assert.ok(existsSync(s.dir));
+    assert.throws(() => inboxDir(s.root, "../.."), /Unusable run id/);
+    const elsewhere = join(s.root, "elsewhere", "r1");
+    mkdirSync(elsewhere, { recursive: true });
+    symlinkSync(join(s.root, "elsewhere"), join(s.root, "subagent-inbox"));
+    removeInbox(join(s.root, "subagent-inbox", "r1"));
+    parentApi.pruneInboxes({}, s.root);
+    assert.ok(existsSync(elsewhere));
+  });
+
+  it("a send that waited is dropped once its run is over or replaced", async (t) => {
+    const s = setup(t);
+    s.serve();
+    const run = running(s);
+    let release = () => {};
+    const first = parentApi.inOrder(run, () => new Promise<void>((r) => { release = r; }));
+    const second = parentApi.steerSubagent(run, "too late", type);
+    await pause(1);
+    parentApi.runningSubagents.delete(run.id);
+    release();
+    await first;
+    assert.match((await second).error, /that run is over/);
+    assert.deepEqual(s.files(), []);
+  });
+
+  it("a message waits for an interrupt to finish, new instructions included", async (t) => {
+    const s = setup(t);
+    const worker = s.serve();
+    worker.runStarted();
+    s.idle = false;
+    const run = running(s, { statusState: createStatusState({ source: "pi", startTimeMs: 0 }) });
+    let phase = "active";
+    const interrupt = parentApi.handleSubagentInterrupt({ name: "w", message: "new plan" }, { deps: {
+      readActivity: () => ({ ok: true, activity: { phase } }), isAsking: () => false,
+      sendEscape: async () => {
+        setTimeout(() => { worker.runEnded(); s.idle = true; worker.settled(true); phase = "waiting"; }, 50);
+      },
+    } });
+    const message = parentApi.steerSubagent(run, "meanwhile", type);
+    assert.equal((await interrupt).details.status, "interrupted");
+    assert.ok((await message).ok);
+    s.idle = true;
+    await pause(1100);
+    assert.deepEqual(s.texts(), ["new plan", "meanwhile"]);
   });
 });
 
 test("a persisted run keeps its inbox; one from before has none", () => {
   const { toPersisted, fromPersisted } = parentApi;
   const base = { id: "a", name: "w", task: "", blockId: "b", startTime: 0, sessionFile: "/s", interactive: false };
-  assert.equal(fromPersisted(toPersisted({ ...base, inbox: "/i" })).inbox, "/i");
+  const saved = toPersisted({ ...base, inbox: "/i", registryDir: "/artifacts/p1" });
+  assert.equal(fromPersisted(saved).inbox, "/artifacts/p1/subagent-inbox/a", "whatever path was saved");
   assert.equal(fromPersisted(toPersisted(base)).inbox, undefined);
 });

@@ -44,7 +44,7 @@ export interface InterruptDeps {
   isAsking(): boolean;
   sendEscape(): Promise<void>;
   /** Deliver `message` through the normal steer path. */
-  deliver(message: string): Promise<{ ok: true } | { error: string }>;
+  deliver(message: string): Promise<{ ok: true; delivery?: { state: string } } | { error: string; delivery?: { state: string } }>;
   sleep(ms: number): Promise<void>;
   now(): number;
   timeoutMs?: number;
@@ -74,6 +74,12 @@ function describeActivity(a: SubagentActivityState): string {
   if (a.activeScope === "streaming") return "streaming a reply";
   return "working";
 }
+
+/** What happened to the message, given how far its delivery is known. */
+const sentAs = (target: InterruptTarget, sent: { delivery?: { state: string } }) =>
+  !target.inbox ? "typed into its pane (this subagent can't confirm it)"
+    : sent.delivery?.state === "queued" ? "saved, but it has not accepted them yet"
+      : "accepted";
 
 const queuedNote = (target: InterruptTarget) =>
   target.inbox
@@ -147,11 +153,11 @@ export async function interruptSubagent(
     }
     const sent = await deps.deliver(message);
     if ("error" in sent) {
-      return out("error", `"${name}" is not working (it is ${phase}), so nothing was interrupted. Delivering your message failed: ${sent.error}`);
+      return out("error", `"${name}" is not working (it is ${phase}), so nothing was interrupted. ${sent.error}`);
     }
     return out(
       "idle",
-      `"${name}" was not working (it was ${phase}), so nothing was interrupted. Your message was still delivered, as a normal steer, the same as subagent_message. ` +
+      `"${name}" was not working (it was ${phase}), so nothing was interrupted. Your instructions were still sent, the same as with subagent_message: ${sentAs(target, sent)}. ` +
         `Wait for its next result.`,
       false,
       true,
@@ -222,14 +228,14 @@ export async function interruptSubagent(
   if ("error" in sent) {
     return out(
       "interrupted",
-      `${stoppedNote} It is parked, waiting, but delivering your message failed: ${sent.error} ` +
-        `Send it again with subagent_message({ name: "${name}", message }).`,
+      `${stoppedNote} It is parked, waiting. ${sent.error}` +
+        (sent.delivery?.state === "uncertain" ? "" : ` You can send it with subagent_message({ name: "${name}", message }).`),
       true,
     );
   }
   return out(
     "interrupted",
-    `${stoppedNote} Your new instructions were ${target.inbox ? "accepted" : "sent"} after the stop. ${queuedNote(target)} and go ahead of your message, in the same turn. ` +
+    `${stoppedNote} Your new instructions were ${sentAs(target, sent)}, after the stop. ${queuedNote(target)} and go ahead of your message, in the same turn. ` +
       `Wait for its next result.`,
     true,
     true,

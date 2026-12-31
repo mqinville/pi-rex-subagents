@@ -612,7 +612,7 @@ describe("ask_user_question outcomes", () => {
     assert.match(steered[0].text, /user answered/i);
     assert.deepEqual(customCalls[0].options.blocked, { kind: "question", message: "Where should the session cache live?" });
     const r = T.askOutcomeResult(outcome, "worker");
-    assert.match(r.content[0].text, /ALREADY DELIVERED/);
+    assert.match(r.content[0].text, /typed into the pane of subagent "worker", which can't confirm it/);
     assert.match(r.content[0].text, /Do not send it again/);
     assert.equal(r.terminate, undefined);
     assert.deepEqual(T.readPendingPickers(), [], "no leftover record");
@@ -743,7 +743,7 @@ describe("ask_user_question outcomes", () => {
     assert.equal(sent[0].m.customType, "ask_user_answer");
     assert.equal(sent[0].o.triggerTurn, false);
     assert.match(sent[0].m.content, /Asked again/);
-    assert.match(sent[0].m.content, /ALREADY DELIVERED/);
+    assert.match(sent[0].m.content, /typed into the pane of subagent "worker", which can't confirm it/);
     assert.equal(steered.length, 1);
     assert.match(steered[0].text, /Answer: In memory/);
     assert.deepEqual(T.readPendingPickers(), []);

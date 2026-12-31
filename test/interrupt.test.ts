@@ -117,7 +117,7 @@ describe("interruptSubagent (core)", () => {
     assert.equal(out.escapeSent, false);
     assert.equal(out.messageDelivered, true);
     assert.deepEqual(log, ["read:waiting", "deliver:next step"]);
-    assert.match(out.text, /delivered, as a normal steer/);
+    assert.match(out.text, /still sent, the same as with subagent_message: typed into its pane/);
   });
 
   it("waiting on a question: nothing sent, points to subagent_message / ask_user_question", async () => {

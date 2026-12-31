@@ -19,7 +19,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createSubagentActivityRecorder } from "./activity.ts";
 import { askingMarkerPath } from "./ask-user.ts";
 import { InboxWorker } from "./inbox-worker.ts";
@@ -249,6 +250,8 @@ export default function (pi: ExtensionAPI) {
   // lands — on `input` (covers a reply steered into the current run) and on
   // `agent_start` (covers a reply that starts a fresh turn after parking).
   let awaitingAnswer = false;
+  /** Id of the latest question; the parent sends it back with an answer from its picker. */
+  let questionId: string | undefined;
   // Whether our blocked/question record is currently shown in the terminal.
   let questionStatusShown = false;
   // Messages of the latest low-level run; agent_settled decides from them.
@@ -271,10 +274,21 @@ export default function (pi: ExtensionAPI) {
     } catch {}
   }
 
+  /** A question asked before a /reload of this session is still waiting. */
+  function restoreQuestion(): void {
+    try {
+      const asked = JSON.parse(readFileSync(askingMarkerPath(process.env.PI_SUBAGENT_SESSION!), "utf8"));
+      questionId = asked.id;
+      awaitingAnswer = true;
+      questionStatusShown = true;
+      statusWriter(formatQuestionStatus(String(asked.question), subagentName));
+    } catch {}
+  }
+
   // Acknowledged messages from the parent. Accepting one answers an open
   // question, exactly like the `input` event of a message typed in the pane.
   const inbox = InboxWorker.fromEnv(pi, {
-    awaitingAnswer: () => awaitingAnswer,
+    question: () => (awaitingAnswer ? questionId : undefined),
     accepted: () => {
       awaitingAnswer = false;
       clearQuestionStatus();
@@ -287,7 +301,13 @@ export default function (pi: ExtensionAPI) {
   // Show widget + status bar on session start
   pi.on("session_start", (event, ctx) => {
     recorder.sessionStart();
-    inbox?.start(ctx, (event as any).reason ?? "startup");
+    const reason = (event as any).reason ?? "startup";
+    if (reason === "reload") {
+      // No first task follows, so without this the session would look like it is still starting.
+      if (ctx.isIdle()) recorder.agentEndWaiting();
+      restoreQuestion();
+    }
+    inbox?.start(ctx, reason);
     const tools = pi.getAllTools();
     toolNames = tools.map((t) => t.name).sort();
     denied = parseDeniedTools(deniedToolsValue);
@@ -459,7 +479,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (event) => {
-    clearQuestionStatus();
+    if ((event as any).reason === "reload" && awaitingAnswer) statusWriter(formatQuestionClear());
+    else clearQuestionStatus();
     recorder.sessionShutdown((event as any).reason);
     inbox?.shutdown((event as any).reason);
   });
@@ -540,7 +561,9 @@ export default function (pi: ExtensionAPI) {
             .slice(0, 4)
             .map((o) => (o.description ? { label: o.label, description: o.description } : { label: o.label }))
         : [];
+      questionId = randomUUID();
       const askData = {
+        id: questionId,
         name: process.env.PI_SUBAGENT_NAME ?? "subagent",
         agent: process.env.PI_SUBAGENT_AGENT ?? "",
         question: params.question,

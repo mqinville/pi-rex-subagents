@@ -16,6 +16,7 @@ import {
   copyFileSync,
   unlinkSync,
   realpathSync,
+  statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import {
@@ -74,11 +75,17 @@ import {
   createInbox,
   failureText,
   inboxDir,
+  inboxRuns,
+  listInbox,
   pendingCount,
   postMessage,
+  readRun,
   removeInbox,
+  servingProcessAlive,
   settleInbox,
+  unreportedRead,
   type Delivery,
+  type InboxRun,
   type WorkerProbe,
 } from "./inbox.ts";
 import { interruptSubagent, type InterruptDeps } from "./interrupt.ts";
@@ -1037,6 +1044,8 @@ interface RunningSubagent {
   interactive: boolean;
   /** When this module last delivered an ask_question from it (not persisted). */
   askedAt?: number;
+  /** Id of that question. */
+  askId?: string;
   /** Calls in flight that the parent was already alerted about (`toolCallKey`). */
   reportedToolCalls?: Set<string>;
   /** Artifact dir of the session that spawned it, which holds its name registry. */
@@ -1533,75 +1542,113 @@ type SteerSender = (blockId: string, text: string) => Promise<void> | void;
  */
 const STEER_SEPARATOR = "\n\n";
 
-const processAlive = (running: RunningSubagent) => launchProcessAlive(running.pidFile, running.launchScriptFile);
+const processAlive = (running: Pick<RunningSubagent, "pidFile" | "launchScriptFile">) =>
+  launchProcessAlive(running.pidFile, running.launchScriptFile);
 
-const workerProbe = (running: RunningSubagent): WorkerProbe => ({
-  alive: () => (readExitCodeFile(running.exitCodeFile) !== null ? false : processAlive(running)),
-  sessionFile: running.sessionFile,
+/** pi may outlive its launch script, so its own process decides once it has announced itself. */
+const workerProbe = (
+  run: Pick<RunningSubagent, "sessionFile" | "exitCodeFile" | "pidFile" | "launchScriptFile">, inbox: string,
+): WorkerProbe => ({
+  alive: () => {
+    if (readExitCodeFile(run.exitCodeFile) !== null) return false;
+    const serving = servingProcessAlive(inbox);
+    return serving === undefined ? processAlive(run) : serving;
+  },
+  sessionFile: run.sessionFile,
 });
 
-/** Messages whose outcome was returned to this session's model or user. */
+/** Messages (and resumed runs) whose outcome was returned to this session's model or user. */
 const reportedMessages = new Set<string>();
 
-/** False for a message whose call was cut off (aborted, or a crashed parent): repeating it must not send it twice. */
-function messageReported(id: string): boolean {
-  if (reportedMessages.has(id)) return true;
+/** Whether an entry of this session's transcript says so. `unsure` if the transcript can't be read. */
+function parentKnows(matches: (details: any) => boolean, unsure = true): boolean {
   try {
-    return latestCtx!.sessionManager.getEntries().some((e: any) => (e.message?.details ?? e.details)?.messageId === id);
+    return latestCtx!.sessionManager.getEntries().some((e: any) => matches(e.message?.details ?? e.details ?? {}));
   } catch {
-    return true;
+    return unsure;
   }
 }
 
-type SteerResult = { ok: true; delivery?: Delivery } | { error: string; delivery?: Delivery };
+/** False for a message whose call was cut off (aborted, or a crashed parent): repeating it must not send it twice. */
+const messageReported = (id: string) => reportedMessages.has(id) || parentKnows((d) => d.messageId === id);
 
-/**
- * Send a message to a running subagent. It goes to the run's inbox, where that
- * process accepts or refuses it; see inbox.ts for what the states mean.
- */
-async function steerSubagent(
-  running: RunningSubagent,
-  message: string,
-  send: SteerSender = pasteAndSubmit,
-  opts: { answer?: boolean; signal?: AbortSignal } = {},
-): Promise<SteerResult> {
-  if (!running.inbox) return typeIntoPane(running, message, send);
-  const dir = running.inbox;
-  const post = async (): Promise<SteerResult> => {
-    // It may have waited for an earlier message to the same run.
-    if (opts.signal?.aborted) return { error: `The call was aborted; nothing was sent to "${running.name}".` };
-    const parent = basename(running.registryDir!);
-    const { workspace, taskId } = running.director ?? {};
-    let delivery: Delivery;
-    try {
-      if (workspace) checkWorkspace(workspace, { session: parent, owner: running.name, taskId }, validateOwnership);
-      delivery = await postMessage(
-        dir,
-        { run: running.id, parent, session: running.sessionFile, task: taskId ?? null, workspace: workspace?.id ?? null },
-        message.trim(),
-        workerProbe(running),
-        { answer: opts.answer, reported: messageReported },
-      );
-    } catch (error: any) {
-      return { error: `Message to subagent "${running.name}" was not sent: ${error?.message ?? String(error)}` };
-    }
-    if (delivery.id && !opts.signal?.aborted) reportedMessages.add(delivery.id);
-    if (delivery.state === "failed") {
-      return { error: `NOT delivered to subagent "${running.name}": ${failureText(delivery.reason)}. It will not see this message.`, delivery };
-    }
-    if (delivery.state === "uncertain") {
-      return {
-        error:
-          `Delivery to subagent "${running.name}" is UNCERTAIN: ${failureText(delivery.reason)}. It may or may not have the message. ` +
-          `Nothing was sent again. Check its pane or subagent_status before repeating the instruction.`,
-        delivery,
-      };
-    }
-    return { ok: true, delivery };
-  };
-  const result = (running.sending ?? Promise.resolve()).then(post, post);
+/** The same for the message a run was resumed with. */
+const resumeReported = (id: string) => reportedMessages.has(id) || parentKnows((d) => d.id === id && d.status === "started");
+
+/** A message with this text that an earlier run of the conversation read, while its sender never learned so. */
+function lostOutcome(artifactDir: string, sessionFile: string, text: string, currentRun?: string): string | undefined {
+  for (const id of inboxRuns(artifactDir)) {
+    if (id === currentRun) continue;
+    const dir = inboxDir(artifactDir, id);
+    if (readRun(dir)?.sessionFile !== sessionFile) continue;
+    const message = unreportedRead(dir, text, messageReported);
+    if (message) return message;
+  }
+  return undefined;
+}
+
+type SteerResult = { ok: true; delivery?: Delivery } | { error: string; delivery?: Delivery };
+interface SteerOptions {
+  /** Id of the question this answers. */
+  answer?: string;
+  signal?: AbortSignal;
+}
+
+/** Run one message or interrupt after another for the same run: their order is what the worker sees. */
+function inOrder<T>(running: RunningSubagent, fn: () => Promise<T>): Promise<T> {
+  const result = (running.sending ?? Promise.resolve()).then(fn, fn);
   running.sending = result;
   return result;
+}
+
+/** Send a message to a running subagent, after any other that is still on its way to it. */
+const steerSubagent = (running: RunningSubagent, message: string, send: SteerSender = pasteAndSubmit, opts: SteerOptions = {}) =>
+  inOrder(running, () => steerNow(running, message.trim(), send, opts));
+
+/**
+ * The message goes to the run's inbox, where that process accepts or refuses
+ * it; see inbox.ts for what the states mean. Runs without an inbox are typed to.
+ */
+async function steerNow(running: RunningSubagent, text: string, send: SteerSender, opts: SteerOptions): Promise<SteerResult> {
+  // Both can have changed while it waited for its turn.
+  if (opts.signal?.aborted) return { error: `The call was aborted; nothing was sent to "${running.name}".` };
+  if (runningSubagents.get(running.id) !== running) {
+    return { error: `Nothing was sent to subagent "${running.name}": that run is over. The same call resumes it.` };
+  }
+  const { workspace, taskId } = running.director ?? {};
+  const parent = running.registryDir ? basename(running.registryDir) : "";
+  let delivery: Delivery;
+  try {
+    if (workspace) checkWorkspace(workspace, { session: parent, owner: running.name, taskId }, validateOwnership);
+    if (!running.inbox) return await typeIntoPane(running, text, send);
+    const earlier = opts.answer ? undefined
+      : running.entryCountBefore !== undefined && running.task.trim() === text && !resumeReported(running.id) ? running.id
+        : lostOutcome(running.registryDir!, running.sessionFile, text, running.id);
+    delivery = earlier
+      ? { id: earlier, state: "read", repeated: true }
+      : await postMessage(
+        running.inbox,
+        { run: running.id, parent, session: running.sessionFile, task: taskId ?? null, workspace: workspace?.id ?? null },
+        text,
+        workerProbe(running, running.inbox),
+        { answer: opts.answer, reported: messageReported },
+      );
+  } catch (error: any) {
+    return { error: `Message to subagent "${running.name}" was not sent: ${error?.message ?? String(error)}` };
+  }
+  if (delivery.id && !opts.signal?.aborted) reportedMessages.add(delivery.id);
+  if (delivery.state === "failed") {
+    return { error: `NOT delivered to subagent "${running.name}": ${failureText(delivery.reason)}. It will not see this message.`, delivery };
+  }
+  if (delivery.state === "uncertain") {
+    return {
+      error:
+        `Delivery to subagent "${running.name}" is UNCERTAIN: ${failureText(delivery.reason)}. It may or may not have the message. ` +
+        `Nothing was sent again. Check its pane or subagent_status before repeating the instruction.`,
+      delivery,
+    };
+  }
+  return { ok: true, delivery };
 }
 
 /**
@@ -1646,8 +1693,8 @@ function steerText(name: string, delivery: Delivery | undefined): string {
   const again = delivery.repeated ? "You already sent this message; it was NOT sent again. " : "";
   if (delivery.state === "queued") {
     return (
-      `${again}Subagent "${name}" is still starting and has not accepted the message yet. It is saved for this run and accepted once the subagent is up. ` +
-      `If it ends without reading it, you are told. Do not send it again.`
+      `${again}Subagent "${name}" is still starting and has not accepted the message yet. It is saved for this run, which accepts or refuses it once it is up. ` +
+      `If it is never read, you are told when the run ends. Do not send it again.`
     );
   }
   return (
@@ -1660,7 +1707,7 @@ function steerText(name: string, delivery: Delivery | undefined): string {
 async function handleSubagentSteer(
   params: { name?: string; message?: string },
   send: SteerSender = pasteAndSubmit,
-  opts: { answer?: boolean; signal?: AbortSignal } = {},
+  opts: SteerOptions = {},
 ) {
   const message = params.message?.trim();
   if (!message) {
@@ -1705,13 +1752,17 @@ async function handleSubagentSteer(
 }
 
 /**
- * A run ended: tell the parent about messages it was sent but never read. The
+ * A run is over: tell the parent about messages it was sent but never read. The
  * note is added to the conversation without starting a turn of its own; the
- * run's result follows it.
+ * run's result follows it. The inbox is removed once nothing in it is needed:
+ * a note is only certain once it is in this session's transcript, and a message
+ * whose sender never learned of its delivery must be recognized if repeated.
  */
-function reportUnread(pi: ExtensionAPI, running: RunningSubagent): void {
-  if (!running.inbox) return;
-  const unread = settleInbox(running.inbox, workerProbe(running));
+function finishInbox(pi: ExtensionAPI, dir: string, run: Pick<InboxRun, "name" | "sessionFile"> & Partial<InboxRun>): void {
+  const probe = workerProbe(run, dir);
+  const all = settleInbox(dir, probe);
+  const noted = (id: string) => parentKnows((d) => Array.isArray(d.undelivered) && d.undelivered.some((u: any) => u?.id === id), false);
+  const unread = all.filter(({ id }) => !noted(id));
   if (unread.length > 0) {
     const lines = unread.map(({ text, state }) => {
       const preview = sanitizeText(text).slice(0, 160);
@@ -1720,22 +1771,37 @@ function reportUnread(pi: ExtensionAPI, running: RunningSubagent): void {
     pi.sendMessage(
       {
         customType: "subagent_status",
-        content: `Subagent "${running.name}" ended without reading ${unread.length === 1 ? "a message" : `${unread.length} messages`} you sent it:\n${lines.map((l) => `• ${l}`).join("\n")}`,
+        content:
+          `Subagent "${run.name}" ended, and ${unread.length === 1 ? "a message" : `${unread.length} messages`} you sent it did not verifiably reach its conversation:\n` +
+          lines.map((l) => `• ${l}`).join("\n"),
         display: true,
-        details: { lines: lines.map((l) => `${running.name}: ${l}`), overflow: 0, undelivered: unread.map(({ id, state }) => ({ id, state })) },
+        details: { lines: lines.map((l) => `${run.name}: ${l}`), overflow: 0, undelivered: unread.map(({ id, state }) => ({ id, state })) },
       },
       { triggerTurn: false },
     );
   }
-  // A pane closed by hand may run on for a while; its files stay for messageState and are pruned later.
-  if (processAlive(running) !== true) removeInbox(running.inbox);
+  if (probe.alive() === false && unread.length === 0 && !listInbox(dir).some((m) => m.state === "read" && !messageReported(m.id))) {
+    removeInbox(dir);
+  }
 }
 
-/** Remove the inboxes of this session's runs that are over. */
-function pruneInboxes(artifactDir: string): void {
-  const root = dirname(inboxDir(artifactDir, "x"));
-  if (!existsSync(root)) return;
-  for (const run of readdirSync(root)) if (!runningSubagents.has(run)) removeInbox(join(root, run));
+/** How long an ended run's messages can still be recognized or reported. */
+const INBOX_KEEP_MS = 24 * 60 * 60 * 1000;
+
+/** Settle what earlier runs of this session left behind: after a crash, or a pane closed by hand. */
+function pruneInboxes(pi: ExtensionAPI, artifactDir: string): void {
+  for (const id of inboxRuns(artifactDir)) {
+    if (runningSubagents.has(id)) continue;
+    const dir = inboxDir(artifactDir, id);
+    try {
+      const run = readRun(dir);
+      if (!run) removeInbox(dir); // nothing was launched with it
+      else if (workerProbe(run, dir).alive() === false) {
+        finishInbox(pi, dir, run);
+        if (Date.now() - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) > INBOX_KEEP_MS) removeInbox(dir);
+      }
+    } catch {} // one unreadable inbox must not keep the others
+  }
 }
 
 /**
@@ -1793,7 +1859,7 @@ async function handleSubagentInterrupt(
     isAsking: () => subagentIsAsking(running),
     sendEscape: () => sendKey(running.blockId, "escape"),
     deliver: async (message) => {
-      const sent = await steerSubagent(running, message, undefined, { signal: opts.signal });
+      const sent = await steerNow(running, message.trim(), pasteAndSubmit, { signal: opts.signal });
       delivery = sent.delivery;
       return sent;
     },
@@ -1801,11 +1867,12 @@ async function handleSubagentInterrupt(
     now: () => Date.now(),
     ...opts.deps,
   };
-  const outcome = await interruptSubagent(
+  // As one step: a message in between would undo the stop, or jump ahead of the new instructions.
+  const outcome = await inOrder(running, () => interruptSubagent(
     { name: running.name, cli: running.cli, canSpawn: !!agentDefs?.subagentAgents?.length, inbox: !!running.inbox },
     params.message,
     deps,
-  );
+  ));
 
   // Show the state the child really reports now (no local override).
   observeRunningSubagent(running);
@@ -2069,9 +2136,11 @@ async function openSubagentBlock(params: {
 }
 
 /** Create a run's inbox. Returns its path and the env vars that tell the worker who it is. */
-function openInbox(artifactDir: string, id: string, parent: string, director?: Assignment): { inbox: string; env: Record<string, string> } {
+function openInbox(
+  artifactDir: string, id: string, parent: string, run: InboxRun, director?: Assignment,
+): { inbox: string; env: Record<string, string> } {
   const inbox = inboxDir(artifactDir, id);
-  createInbox(inbox);
+  createInbox(inbox, run);
   return {
     inbox,
     env: {
@@ -2295,7 +2364,9 @@ async function launchSubagent(
   env.PI_SUBAGENT_SESSION = subagentSessionFile;
   env.PI_SUBAGENT_ID = id;
   env.PI_SUBAGENT_ACTIVITY_FILE = activityFile;
-  const { inbox, env: inboxEnv } = openInbox(artifactDir, id, sessionId, director);
+  const { inbox, env: inboxEnv } = openInbox(
+    artifactDir, id, sessionId, { name: subagentName, sessionFile: subagentSessionFile, exitCodeFile, pidFile, launchScriptFile: scriptFile }, director,
+  );
   Object.assign(env, inboxEnv, groupEnv(sessionId));
 
   // Pass task and skill prompts to the sub-agent.
@@ -2482,12 +2553,14 @@ interface PendingPicker {
   sessionFile: string;
   questions: AskQuestion[];
   openedAt: number;
+  /** Id of the subagent's question it was opened for. */
+  question?: string;
   /** Already asked again once: never re-asked a second time. */
   reasked?: boolean;
 }
 
 type AskOutcome =
-  | { kind: "answered"; answers: QuestionAnswer[]; delivered?: boolean; unconfirmed?: true; deliveryError?: string; messageId?: string }
+  | { kind: "answered"; answers: QuestionAnswer[]; delivered?: boolean; delivery?: string; deliveryError?: string; messageId?: string }
   | { kind: "dismissed" }
   | { kind: "settled"; reason: string }
   | { kind: "interrupted"; reason: string; willReask: boolean }
@@ -2543,12 +2616,24 @@ function subagentIsAsking(running: RunningSubagent): boolean {
   return existsSync(askingMarkerPath(running.sessionFile));
 }
 
+/** Id of the question it is waiting on. Older subagents give none, but every question has its own time. */
+function openQuestion(running: RunningSubagent): string | undefined {
+  try {
+    const asked = JSON.parse(readFileSync(askingMarkerPath(running.sessionFile), "utf8"));
+    const id = asked.id ?? asked.askedAt;
+    return id === undefined ? undefined : String(id);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Why a subagent question no longer needs the user, or null while it does.
  * `watchMarker`: the subagent's "asking" marker was seen (or a question was
- * delivered from it), so its disappearance means it was answered elsewhere.
+ * delivered from it), so its disappearance means it was answered elsewhere. So
+ * does another question than `question` being open.
  */
-function settledReason(name: string, sessionFile: string, watchMarker: boolean): string | null {
+function settledReason(name: string, sessionFile: string, watchMarker: boolean, question?: string): string | null {
   const running = findRunningForAsk(name, sessionFile);
   if (!running) {
     const failed = failedSubagents.get(name);
@@ -2556,7 +2641,7 @@ function settledReason(name: string, sessionFile: string, watchMarker: boolean):
       ? `subagent "${name}" has stopped (${failed.reason})`
       : `subagent "${name}" is no longer running (it exited or its pane was closed)`;
   }
-  if (watchMarker && !subagentIsAsking(running)) {
+  if (watchMarker && (!subagentIsAsking(running) || (question !== undefined && openQuestion(running) !== question))) {
     return `subagent "${name}" already got an answer (it was answered in its own pane or by another message)`;
   }
   return null;
@@ -2570,7 +2655,7 @@ function settledReason(name: string, sessionFile: string, watchMarker: boolean):
 async function runAskUser(
   ctx: ExtensionContext,
   params: { questions: unknown; subagent?: string },
-  opts: { signal?: AbortSignal; reask?: boolean; steer?: SteerSender } = {},
+  opts: { signal?: AbortSignal; reask?: boolean; question?: string; steer?: SteerSender } = {},
 ): Promise<AskOutcome> {
   if (ctx.mode !== "tui" || !ctx.hasUI) {
     return { kind: "unavailable", reason: `no interactive terminal UI (mode: ${ctx.mode ?? "unknown"})` };
@@ -2582,6 +2667,7 @@ async function runAskUser(
 
   let sessionFile = "";
   let watchMarker = false;
+  let question = opts.question;
   if (subagentName) {
     const running = findRunningForAsk(subagentName);
     if (!running) {
@@ -2590,21 +2676,24 @@ async function runAskUser(
     }
     sessionFile = running.sessionFile;
     watchMarker = subagentIsAsking(running) || running.askedAt !== undefined;
+    question ??= openQuestion(running);
   }
 
   return withPickerLock(async () => {
     if (opts.signal?.aborted) return { kind: "interrupted", reason: "the tool call was aborted", willReask: false };
     if (subagentName) {
-      const reason = settledReason(subagentName, sessionFile, watchMarker);
+      const reason = settledReason(subagentName, sessionFile, watchMarker, question);
       if (reason) return { kind: "settled", reason };
-      if (subagentIsAsking(findRunningForAsk(subagentName, sessionFile)!)) watchMarker = true;
+      const running = findRunningForAsk(subagentName, sessionFile)!;
+      if (subagentIsAsking(running)) watchMarker = true;
+      question ??= openQuestion(running);
     }
 
     const id = Math.random().toString(16).slice(2, 10);
     if (subagentName) {
       writePendingPickers([
         ...readPendingPickers().filter((p) => !(p.subagent === subagentName && p.sessionFile === sessionFile)),
-        { id, subagent: subagentName, sessionFile, questions, openedAt: Date.now(), ...(opts.reask ? { reasked: true } : {}) },
+        { id, subagent: subagentName, sessionFile, questions, openedAt: Date.now(), ...(question ? { question } : {}), ...(opts.reask ? { reasked: true } : {}) },
       ]);
     }
     const dropRecord = () => writePendingPickers(readPendingPickers().filter((p) => p.id !== id));
@@ -2614,7 +2703,7 @@ async function runAskUser(
     let settled: string | null = null;
     const watch = subagentName
       ? setInterval(() => {
-          const reason = settledReason(subagentName, sessionFile, watchMarker);
+          const reason = settledReason(subagentName, sessionFile, watchMarker, question);
           if (reason) {
             settled = reason;
             picker.close("settled");
@@ -2670,23 +2759,23 @@ async function runAskUser(
     let err: unknown;
     let details: any;
     try {
-      // `answer`: refused if the question got answered in the pane at this very moment.
+      // Refused if this very question was answered in the pane in the meantime.
       const steer = await handleSubagentSteer(
         { name: subagentName, message: formatAnswerForSubagent(answers) },
         opts.steer,
-        { answer: watchMarker, signal: opts.signal },
+        { answer: question, signal: opts.signal },
       );
       details = steer.details;
       err = details?.error;
     } catch (e: any) {
       err = e?.message ?? String(e);
     }
-    if (err) return { kind: "answered", answers, delivered: false, deliveryError: String(err) };
-    return {
-      kind: "answered", answers, delivered: true,
-      ...(details?.delivery === "typed" ? { unconfirmed: true as const } : {}),
-      ...(details?.messageId ? { messageId: details.messageId } : {}),
+    const sent = {
+      ...(details?.delivery ? { delivery: details.delivery as string } : {}),
+      ...(details?.messageId ? { messageId: details.messageId as string } : {}),
     };
+    if (err) return { kind: "answered", answers, delivered: false, deliveryError: String(err), ...sent };
+    return { kind: "answered", answers, delivered: true, ...sent };
   });
 }
 
@@ -2699,10 +2788,13 @@ function askOutcomeResult(outcome: AskOutcome, subagent?: string) {
       const body = formatAnswersForAgent(outcome.answers);
       if (!subagent) text = `The user answered:\n${body}`;
       else if (outcome.delivered) {
-        text =
-          `The user answered:\n${body}\n\nThis answer was ALREADY DELIVERED to ${target} word for word` +
-          `${outcome.unconfirmed ? " (typed into its pane, not confirmed)" : ""}. ` +
-          `Do not send it again with subagent_message. Its result arrives as usual when it finishes.`;
+        const how =
+          outcome.delivery === "typed" ? `was typed into the pane of ${target}, which can't confirm it. `
+            : outcome.delivery === "queued" ? `is saved for ${target}, which has not accepted it yet. `
+              : `was ALREADY DELIVERED to ${target} word for word. `;
+        text = `The user answered:\n${body}\n\nThis answer ${how}Do not send it again with subagent_message. Its result arrives as usual when it finishes.`;
+      } else if (outcome.delivery === "uncertain") {
+        text = `The user answered:\n${body}\n\n${outcome.deliveryError}`;
       } else {
         text =
           `The user answered:\n${body}\n\nThe answer was NOT delivered to ${target}: ${outcome.deliveryError}. ` +
@@ -2768,7 +2860,8 @@ function reaskInterruptedPickersUnsafe(pi: ExtensionAPI, steer?: SteerSender): v
     if (p.reasked) continue;
     const running = findRunningForAsk(p.subagent, p.sessionFile);
     if (!running || !subagentIsAsking(running)) continue;
-    void runAskUser(ctx, { questions: p.questions, subagent: p.subagent }, { reask: true, steer })
+    if (p.question && openQuestion(running) !== p.question) continue; // it has moved on
+    void runAskUser(ctx, { questions: p.questions, subagent: p.subagent }, { reask: true, question: p.question, steer })
       .then((outcome) => {
         if (outcome.kind === "interrupted" || outcome.kind === "unavailable") return;
         const r = askOutcomeResult(outcome, p.subagent);
@@ -3187,7 +3280,8 @@ function fromPersisted(p: PersistedSubagent): RunningSubagent {
     reportedToolCalls: new Set(p.reportedToolCalls ?? []),
     // Older state files don't have it: they are the main session's own.
     registryDir: p.registryDir ?? persistArtifactDir ?? undefined,
-    inbox: p.inbox,
+    // Only a flag: the path always follows from this session and the run.
+    inbox: p.inbox ? inboxDir(persistArtifactDir ?? p.registryDir!, p.id) : undefined,
     statusState: createStatusState({ source: p.cli === "claude" ? "claude" : "pi", startTimeMs: p.startTime }),
   };
 }
@@ -3214,7 +3308,7 @@ const directors = new WeakMap<ExtensionAPI, ReturnType<typeof registerDirector>>
 function complete(pi: ExtensionAPI, running: RunningSubagent, result: SubagentResult, triggerTurn: boolean) {
   if (running.director && runningSubagents.get(running.id) !== running) return;
   try {
-    reportUnread(pi, running);
+    if (running.inbox) finishInbox(pi, running.inbox, running);
   } catch {} // never at the cost of the result
   const director = directors.get(pi);
   let receipt: Receipt | undefined;
@@ -3394,6 +3488,9 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
   }
   if (!state) {
     stateReady = true;
+    try {
+      pruneInboxes(pi, persistArtifactDir);
+    } catch {}
     directors.get(pi)?.recover(latestCtx!, [], reason === "reload");
     return;
   }
@@ -3415,7 +3512,7 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
   stateReady = true;
   let delivered: Set<string> | undefined;
   try {
-    pruneInboxes(persistArtifactDir); // before anything new can be launched
+    pruneInboxes(pi, persistArtifactDir); // before anything new can be launched
   } catch {}
   try {
     delivered = directors.get(pi)?.recover(latestCtx!, [...runningSubagents.keys()], triggerAway);
@@ -3657,9 +3754,6 @@ export const __test__ = {
     groupContext = null;
     groupSessionId = null;
   },
-  setLatestCtx(ctx: ExtensionContext | null) {
-    latestCtx = ctx;
-  },
   updateWidget,
   borderLine,
   renderSubagentWidgetLines,
@@ -3686,7 +3780,13 @@ export const __test__ = {
   reservedNames,
   steerSubagent,
   handleSubagentSteer,
-  reportUnread,
+  finishInbox,
+  pruneInboxes,
+  lostOutcome,
+  setLatestCtx(ctx: ExtensionContext | null) {
+    latestCtx = ctx;
+  },
+  inOrder,
   handleSubagentInterrupt,
   handleSubagentStatus,
   collectStatusRecords,
@@ -3784,7 +3884,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     if (!isRexAvailable()) return;
     const sessionId = ctx.sessionManager.getSessionId();
     getGroupContext(sessionId);
-    if (!isMainSession()) return; // nested subagents don't reattach
+    if (!isMainSession()) {
+      // Nested subagents don't reattach, but earlier ones may have left messages.
+      try {
+        pruneInboxes(pi, getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId));
+      } catch {}
+      return;
+    }
     persistArtifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
     stateReady = false;
     writeWarning = false;
@@ -3838,7 +3944,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     }
 
     const children = [...runningSubagents.values()];
-    for (const { inbox } of children) if (inbox) removeInbox(inbox);
     const failedPanes = [...failedSubagents.values()];
     for (const agent of children) agent.abortController?.abort("detach");
     // Their panes close below, without going through finishSubagent.
@@ -3851,6 +3956,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         closeSubagentBlock(gctx, id).catch(() => {}),
       );
       await Promise.race([Promise.allSettled(closes), new Promise((r) => setTimeout(r, 5000))]);
+      for (const child of children) {
+        try {
+          if (child.inbox && workerProbe(child, child.inbox).alive() === false) removeInbox(child.inbox);
+        } catch {}
+      }
     }
   });
 
@@ -4435,6 +4545,16 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           }
         }
 
+        // The call that sent this may have been cut off after the last run read it.
+        const earlier = scheduled ? undefined : lostOutcome(parentArtifactDir, sessionPath, message.trim());
+        if (earlier) {
+          reportedMessages.add(earlier);
+          const text =
+            `You already sent this message to "${requestedName}"; its last run read it and has ended since. It was NOT sent again and nothing was resumed. ` +
+            `Its result was delivered separately. If you do want it repeated, send it once more.`;
+          return { content: [{ type: "text" as const, text }], details: { name: requestedName, status: "steered", delivery: "read", messageId: earlier } };
+        }
+
         // Reconstruct the sandbox from the snapshot written at spawn time.
         // Without it we cannot safely resume: relaunching bare would load every
         // global extension + the full toolset. Refuse rather than escalate.
@@ -4508,15 +4628,16 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         env.PI_SUBAGENT_ID = id;
         env.PI_SUBAGENT_ACTIVITY_FILE = activityFile;
         if (autoExit) env.PI_SUBAGENT_AUTO_EXIT = "1";
-        const { inbox, env: inboxEnv } = openInbox(artifactDir, id, sessionId, assignment);
-        Object.assign(env, inboxEnv, groupEnv(sessionId));
-
         const { exitCodeFile, pidFile } = runSidecars(artifactDir, id);
         const launchScriptFile = join(
           artifactDir,
           "subagent-scripts",
           `${safeFileName(name, "resume")}-resume-${id}.sh`,
         );
+        const { inbox, env: inboxEnv } = openInbox(
+          artifactDir, id, sessionId, { name, sessionFile: sessionPath, exitCodeFile, pidFile, launchScriptFile }, assignment,
+        );
+        Object.assign(env, inboxEnv, groupEnv(sessionId));
         const script = buildLaunchScript({
           header: [
             `Subagent resume script for ${name}`,
@@ -4582,6 +4703,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // The new run owns the entry now; the previous outcome no longer applies.
         markNameResumed(parentArtifactDir, name, { runId: id, startedAt: startTime, sessionFile: sessionPath });
 
+        if (!_signal?.aborted) reportedMessages.add(id);
         commitWorker(running);
         // Fire-and-forget watcher; the result is steered back when it ends.
         startWatching(pi, running);

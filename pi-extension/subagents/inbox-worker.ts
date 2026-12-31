@@ -14,14 +14,18 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { statSync, watch, type FSWatcher } from "node:fs";
 import {
-  claimInbox, closeInbox, INBOX_ENTRY, listInbox, moveMessage, processInstance, readMessage, samePath,
+  claimInbox, closeInbox, INBOX_ENTRY, listInbox, moveMessage, processInstance, readMessage, samePath, takeWake,
   type InboxAddress, type InboxFile, type InboxMessage, type RefusalReason,
 } from "./inbox.ts";
 
 /** Safety net behind fs.watch, which may miss or merge events. */
 const SCAN_MS = 1000;
-/** Idle this long without the message in the conversation: pi rejected it. */
-const REJECTED_MS = 10_000;
+/**
+ * Idle this long without the message in the conversation: pi rejected it. Long,
+ * because pi looks idle while other extensions still handle `agent_settled`,
+ * and starts the turn after them.
+ */
+const REJECTED_MS = 60_000;
 
 interface Held {
   file: InboxFile;
@@ -31,8 +35,8 @@ interface Held {
 }
 
 export interface InboxHooks {
-  /** An `ask_question` is waiting for its answer. */
-  awaitingAnswer(): boolean;
+  /** Id of the `ask_question` that is waiting for its answer. */
+  question(): string | undefined;
   /** A message was accepted: like any input, it answers an open question. */
   accepted(): void;
   /** pi did not take the messages a turn was to start with. That turn will not come. */
@@ -53,6 +57,8 @@ export class InboxWorker {
   #started = false;
   /** Stopped by Escape: held messages wait for the next one, or for the user. */
   #parked = false;
+  /** Told to continue while the stop was still taking effect. */
+  #woken = false;
   #runEnded = true;
   #shown: string | undefined;
   #timer: NodeJS.Timeout | undefined;
@@ -83,6 +89,7 @@ export class InboxWorker {
         const message = file.state === "accepted" ? readMessage(this.#dir, file.file) : null;
         if (message) this.#held.push({ file, message, late: false });
       }
+      this.#parked = reason === "reload" && this.#wasStopped();
       this.#watcher = watch(this.#dir, () => this.#wake());
       this.#watcher.on("error", () => {});
       this.#watcher.unref();
@@ -95,6 +102,7 @@ export class InboxWorker {
   runStarted(): void {
     this.#started = true;
     this.#parked = false;
+    this.#woken = false;
     this.#runEnded = false;
   }
 
@@ -120,7 +128,7 @@ export class InboxWorker {
     this.#runEnded = true;
     this.#scan();
     this.#reconcile();
-    if (aborted) this.#parked = !this.#held.some((h) => h.late);
+    if (aborted) this.#parked = !this.#woken && !this.#held.some((h) => h.late);
     this.#show();
     return this.#pump() || this.#sent.size > 0;
   }
@@ -159,6 +167,15 @@ export class InboxWorker {
     } catch {} // a stale ctx, or the inbox is gone
   }
 
+  /** The last thing in the conversation is an aborted reply. */
+  #wasStopped(): boolean {
+    const last: any = this.#ctx!.sessionManager.getEntries().findLast((e: any) => e.type === "message");
+    return last?.message?.role === "assistant" && last.message.stopReason === "aborted";
+  }
+
+  /** What arrives now comes after the stop of the latest run, if it was stopped. */
+  #afterRun = () => this.#started && (this.#runEnded || !!this.#ctx?.signal?.aborted);
+
   /** The conversation on screen is the one this run was launched for. */
   #here = () => samePath(this.#ctx?.sessionManager.getSessionFile(), this.#me.session);
 
@@ -182,7 +199,7 @@ export class InboxWorker {
         return "workspace";
       }
     }
-    if (m.answer && !this.#hooks.awaitingAnswer()) return "answered";
+    if (m.answer && m.answer !== this.#hooks.question()) return "answered";
     return null;
   }
 
@@ -194,18 +211,24 @@ export class InboxWorker {
     } catch {
       return;
     }
+    if (takeWake(this.#dir) && this.#afterRun()) {
+      this.#woken = true;
+      this.#parked = false;
+    }
+    if (!files.some((f) => f.state === "new")) return this.#show();
+    const read = this.#inConversation();
     const known = new Set(files.filter((f) => f.state !== "new").map((f) => f.id));
     for (const file of files) {
       if (file.state !== "new") continue;
       const message = readMessage(this.#dir, file.file);
-      const refusal = known.has(file.id) || this.#inConversation().has(file.id) ? "duplicate" : this.#refusal(message, file.id);
+      const refusal = known.has(file.id) || read.has(file.id) ? "duplicate" : this.#refusal(message, file.id);
       known.add(file.id);
       if (refusal) {
         this.#move(file, `refused-${refusal}`);
         continue;
       }
       if (!this.#move(file, "accepted")) continue; // withdrawn just now
-      const late = this.#runEnded || !!this.#ctx?.signal?.aborted;
+      const late = this.#afterRun();
       this.#held.push({ file: { ...file, file: file.file.replace(/new$/, "accepted"), state: "accepted" }, message: message!, late });
       this.#hooks.accepted();
       if (late) this.#parked = false;
