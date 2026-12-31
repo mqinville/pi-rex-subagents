@@ -15,7 +15,7 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { ENTRY_TYPE, registerMode, type DirectorMode } from "../pi-extension/subagents/director/mode.ts";
+import { ENTRY_TYPE, parseCommand, registerMode, type DirectorMode } from "../pi-extension/subagents/director/mode.ts";
 
 // These tests run real pi sessions with a scripted model, so tool restoration, /reload, /tree and
 // forks behave as in pi rather than as in a fake of it.
@@ -38,6 +38,8 @@ interface World {
   errors: string[];
   status: Map<string, string | undefined>;
   hooks: { available: () => boolean; summary: () => string; tasks: () => string; prompt: () => string };
+  /** Calls that reach the scheduler, the workspace actions or the queue. */
+  effects: string[];
   respond: (...r: any[]) => void;
 }
 
@@ -57,7 +59,7 @@ async function start(
   sessionManager: SessionManager,
   opts: { systemPrompt?: string; reason?: "startup" | "resume" | "fork" | "new"; extra?: (pi: ExtensionAPI) => void; noDirectorTask?: boolean } = {},
 ): Promise<World> {
-  const w = { requests: [], executed: [], notes: [], errors: [], status: new Map() } as unknown as World;
+  const w = { effects: [], requests: [], executed: [], notes: [], errors: [], status: new Map() } as unknown as World;
   w.hooks = { available: () => true, summary: () => "2 running\n1 done", tasks: () => "T1 build", prompt: () => "T1: build [running]" };
 
   const tool = (pi: ExtensionAPI, name: string, extra: object = {}) =>
@@ -76,6 +78,9 @@ async function start(
     w.mode = registerMode(pi, {
       available: () => w.hooks.available(), summary: () => w.hooks.summary(),
       tasks: () => w.hooks.tasks(), prompt: () => w.hooks.prompt(),
+      control: (input) => (w.effects.push(input), "controlled"),
+      workspace: async (input) => (w.effects.push(input), "done"),
+      changed: () => void w.effects.push("wake"),
     });
     for (const name of CONTRACT_TOOLS) tool(pi, name);
     if (!opts.noDirectorTask) tool(pi, "director_task", { defaultActive: false });
@@ -224,6 +229,74 @@ describe("director mode: switching", () => {
     assert.equal(w.requests.length, 1);
     const user = w.session.messages.find((m) => m.role === "user") as any;
     assert.equal(user.content[0].text, "status page is broken, fix it");
+  });
+});
+
+describe("director mode: command grammar", () => {
+  const sha = "a1".repeat(20);
+  const malformed = [
+    "on now", "off please", "on 1", "off.", "status 2", "status?", "tasks all", "pause now", "resume all", "pause T1",
+    "limit", "limit 0", "limit -1", "limit 1.5", "limit 1e3", "limit abc", "limit two", "limit 2 3", "limit 2 workers",
+    "limit=2", "limit: 2", "limit 2.", "limit 9007199254740992", `limit ${"9".repeat(400)}`,
+    "budget", "budget 0", "budget -5", "budget $5", "budget 5 USD", "Budget 5 usd", "budget 5 US dollars", "budget USD 5",
+    "budget 5usd", "budget 1,5", "budget 1e400", "budget NaN", "budget Infinity", "budget off now", "budget:5",
+    `budget ${"9".repeat(400)}`, `budget 0.${"0".repeat(400)}1`,
+    "cancel", "cancel 1", "cancel T1 T2", "cancel T1 and T2", "cancel all", "prioritize", "prioritize T1 now", "prioritize first",
+    "review", "review 1", "review T1 abc", "review T1 -1", "review T1 2 3", "review T1 99999999999999999999",
+    "integrate", "integrate T1", `integrate 1 ${sha}`, "integrate T1 abc1234", `integrate T1 ${sha} now`,
+    "cleanup", "cleanup 1", `cleanup T1 ${sha}`, "cleanup T1 force",
+  ];
+  const directives = [
+    "status page is broken, fix it", "do something", "do more", "on it: fix the login bug", "off-by-one error in the parser",
+    "status: the build fails, fix it", "tasks are failing in CI", "pause button does nothing", "resume the work on the parser",
+    "limit the API to 5 requests per second", "limit 5 requests per second in the gateway", "budget page shows 5 USD twice",
+    "cancel button is broken", "prioritize the failing tests", "review auth.ts", "review the changes from T1",
+    "budgeting screen is wrong", "statuses\nshould refresh", "fix limit 2",
+  ];
+
+  it("tells commands, mistyped commands and directives apart", () => {
+    for (const input of malformed) assert.equal(parseCommand(input).kind, "invalid", input);
+    for (const input of directives) assert.equal(parseCommand(input).kind, "directive", input);
+    for (const input of ["", "on", " OFF ", "Status", "tasks"]) assert.equal(parseCommand(input).kind, "mode", input);
+    for (const input of ["limit 2", "budget 5", "budget .5", "budget OFF", "pause", "resume", "cancel t1", "prioritize T12"]) {
+      assert.deepEqual(parseCommand(input), { kind: "control", input: input.toLowerCase() }, input);
+    }
+    for (const input of ["review T1", "review T1 20", `integrate T1 ${sha}`, `integrate T1 ${"b".repeat(64)}`, "cleanup T1"]) {
+      assert.deepEqual(parseCommand(input), { kind: "workspace", input: input.toLowerCase() }, input);
+    }
+  });
+
+  for (const state of ["off", "on"]) {
+    it(`changes, sends and wakes nothing for a mistyped command while ${state}`, async () => {
+      const w = await start(SessionManager.inMemory(dir));
+      if (state === "on") await cmd(w, "on");
+      const tools = active(w);
+      const entries = w.session.sessionManager.getEntries().length;
+      w.effects.length = 0;
+      for (const input of malformed) {
+        w.notes.length = 0;
+        await cmd(w, input);
+        assert.match(w.notes.join("\n"), /usage: \/heswiredin .*Nothing was changed or sent/, input);
+      }
+      assert.equal(w.mode.active(), state === "on");
+      assert.deepEqual(active(w), tools);
+      assert.equal(w.session.sessionManager.getEntries().length, entries);
+      assert.deepEqual(w.effects, []);
+      assert.equal(w.requests.length, 0);
+    });
+  }
+
+  it("runs valid commands only while on", async () => {
+    const w = await start(SessionManager.inMemory(dir));
+    await cmd(w, "budget 5");
+    assert.match(w.notes.at(-1)!, /switch on before/);
+    assert.deepEqual(w.effects, []);
+    await cmd(w, "on");
+    w.effects.length = 0;
+    await cmd(w, "Budget 5");
+    await cmd(w, "limit 2");
+    assert.deepEqual(w.effects, ["budget 5", "limit 2"]);
+    assert.equal(w.requests.length, 0);
   });
 });
 

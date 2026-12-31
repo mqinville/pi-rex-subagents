@@ -105,6 +105,96 @@ function sameSet(a: readonly string[], b: readonly string[]): boolean {
   return set.size === new Set(b).size && b.every((name) => set.has(name));
 }
 
+/** Argument form of each command word. Only these exact forms run; any case. */
+const USAGE = {
+  on: "on",
+  off: "off",
+  status: "status",
+  tasks: "tasks",
+  pause: "pause",
+  resume: "resume",
+  limit: "limit <positive integer>",
+  budget: "budget <positive USD|off>",
+  cancel: "cancel T1",
+  prioritize: "prioritize T1",
+  review: "review T1 [offset]",
+  integrate: "integrate T1 <full reviewed SHA>",
+  cleanup: "cleanup T1",
+} as const;
+
+type CommandWord = keyof typeof USAGE;
+
+export type ParsedCommand =
+  | { kind: "mode"; word: "" | "on" | "off" | "status" | "tasks" }
+  | { kind: "control"; input: string }
+  | { kind: "workspace"; input: string }
+  | { kind: "invalid"; usage: string }
+  | { kind: "directive" };
+
+function isValid(word: CommandWord, args: string[]): boolean {
+  const [a = "", b = ""] = args;
+  const task = /^t\d+$/.test(a);
+  switch (word) {
+    case "limit":
+      return args.length === 1 && /^\d+$/.test(a) && Number.isSafeInteger(Number(a)) && Number(a) > 0;
+    case "budget":
+      // Number() turns very long input into Infinity or 0.
+      return args.length === 1 && (a === "off" || (/^(?:\d+\.?\d*|\.\d+)$/.test(a) && Number.isFinite(Number(a)) && Number(a) > 0));
+    case "cancel":
+    case "prioritize":
+    case "cleanup":
+      return args.length === 1 && task;
+    case "review":
+      return task && (args.length === 1 || (args.length === 2 && /^\d+$/.test(b) && Number.isSafeInteger(Number(b))));
+    case "integrate":
+      return args.length === 2 && task && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(b);
+    default:
+      return args.length === 0;
+  }
+}
+
+/** Whether a word reads as an argument of a command rather than as part of a sentence. */
+function isArgument(token: string): boolean {
+  const word = token.replace(/^[("'`]+|[)"'`.,;:!?]+$/g, "");
+  return (
+    /^(?:|[-+]?[$€£]?\.?\d[\d.,_]*(?:e[-+]?\d+)?(?:[a-z]{1,3}|[%$€£])?|t\d+|[$€£=:]+|--?[a-z][a-z-]*|<.*>)$/.test(word) ||
+    /^(?=.*\d)[0-9a-f]{7,64}$/.test(word) ||
+    /^(?:on|off|none|unlimited|infinity|nan|us|usd|eur|cad|gbp|dollars?|bucks|workers?|slots?|now|please|all|and|yes|no|true|false|force)$/.test(word)
+  );
+}
+
+/**
+ * Split the command's input into a command, a mistyped command (rejected, never sent to the model)
+ * or a directive. A sentence that merely starts with a command word ("status page is broken") is a
+ * directive; integrate and cleanup are approvals, so their words are always reserved.
+ */
+export function parseCommand(input: string): ParsedCommand {
+  const text = input.trim().toLowerCase();
+  if (!text) return { kind: "mode", word: "" };
+  const match = /^([a-z]+)(?:$|(?=[\s=:.,;!?]))([=:.,;!?]*)([\s\S]*)$/.exec(text);
+  if (!match || !Object.hasOwn(USAGE, match[1])) return { kind: "directive" };
+  const word = match[1] as CommandWord;
+  const [, , punctuation, rest] = match;
+  const args = rest.split(/\s+/).filter(Boolean);
+
+  if (!punctuation && isValid(word, args)) {
+    if (word === "on" || word === "off" || word === "status" || word === "tasks") return { kind: "mode", word };
+    const workspace = word === "review" || word === "integrate" || word === "cleanup";
+    return { kind: workspace ? "workspace" : "control", input: text };
+  }
+
+  const [first = ""] = args;
+  const attempt =
+    word === "integrate" ||
+    word === "cleanup" ||
+    args.every(isArgument) ||
+    // "limit 5 widgets", "budget abc", "cancel everything", "review T1 again"
+    ((word === "limit" || word === "budget") && (args.length === 1 || (args.length === 2 && /^[-+]?[$€£]?\.?\d|^[$€£]|^off$/.test(first)))) ||
+    ((word === "cancel" || word === "prioritize") && args.length === 1) ||
+    ((word === "cancel" || word === "prioritize" || word === "review") && args.length <= 2 && /^t\d+\b/.test(first));
+  return attempt ? { kind: "invalid", usage: USAGE[word] } : { kind: "directive" };
+}
+
 export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
   /** Tools to restore when switching off; set exactly while the mode is on. */
   let snapshot: string[] | undefined;
@@ -303,20 +393,30 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
       const input = args.trim();
       const reject = (reason: string) => ctx.ui.notify(`Director mode: ${reason}`, "warning");
 
-      if (/^(?:(?:integrate|cleanup)(?:\s|$)|review\s+t\d+(?:\s+\d+)?$)/i.test(input)) {
+      // Parsed in full before anything happens: a mistyped command must not switch the mode on,
+      // reach the model or wake the queue.
+      const parsed = parseCommand(input);
+      if (parsed.kind === "invalid") return reject(`usage: /${COMMAND} ${parsed.usage}. Nothing was changed or sent.`);
+      if (parsed.kind === "workspace") {
         if (!isActive() || !hooks.workspace || !ctx.hasUI) return reject("workspace actions require interactive director mode.");
-        try { ctx.ui.notify(await hooks.workspace(input.toLowerCase(), ctx), "info"); }
+        try { ctx.ui.notify(await hooks.workspace(parsed.input, ctx), "info"); }
         catch (error) { reject(String(error)); }
         return;
       }
-      if (hooks.control && /^(?:(?:limit|budget|cancel|prioritize)(?:\s+\S+)?|pause|resume)$/i.test(input)) {
+      if (parsed.kind === "control") {
         if (!isActive()) return reject("switch on before managing the scheduler.");
-        try { ctx.ui.notify(hooks.control(input.toLowerCase()), "info"); }
+        if (!hooks.control) return reject("the scheduler is not available.");
+        try { ctx.ui.notify(hooks.control(parsed.input), "info"); }
         catch (error) { reject(String(error)); }
         return;
       }
-      // Only the whole input is a keyword: "status page is broken" is a directive.
-      switch (input.toLowerCase()) {
+      if (parsed.kind === "directive") {
+        const problem = isActive() ? (busy(ctx) ?? unavailable()) : switchOn(ctx);
+        if (problem) return reject(`${problem} The directive was not sent.`);
+        pi.sendUserMessage(input);
+        return;
+      }
+      switch (parsed.word) {
         case "status": {
           const summary = text(hooks.summary);
           const lines = snapshot
@@ -333,7 +433,7 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
         case "":
         case "on":
         case "off": {
-          const on = input ? input.toLowerCase() === "on" : !isActive();
+          const on = parsed.word ? parsed.word === "on" : !isActive();
           if (on === isActive()) {
             ctx.ui.notify(`Director mode is already ${on ? "on" : "off"}.`, "info");
             return;
@@ -343,11 +443,6 @@ export function registerMode(pi: ExtensionAPI, hooks: ModeHooks): DirectorMode {
           if (!on) switchOff(ctx);
           ctx.ui.notify(on ? "Wired in: the agent now only delegates." : "Director mode off: tools restored.", "info");
           return;
-        }
-        default: {
-          const problem = isActive() ? (busy(ctx) ?? unavailable()) : switchOn(ctx);
-          if (problem) return reject(`${problem} The directive was not sent.`);
-          pi.sendUserMessage(input);
         }
       }
     },
