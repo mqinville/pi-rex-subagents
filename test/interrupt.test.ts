@@ -10,6 +10,7 @@ import { interruptSubagent, type InterruptDeps } from "../pi-extension/subagents
 import { readSubagentActivityFile, type ActivityReadResult } from "../pi-extension/subagents/activity.ts";
 import { createStatusState } from "../pi-extension/subagents/status.ts";
 import { legacyWorker } from "./legacy-worker.ts";
+import { liveWorker } from "./live-worker.ts";
 import { askingMarkerPath } from "../pi-extension/subagents/ask-user.ts";
 
 const testApi = (subagentsModule as any).__test__;
@@ -71,7 +72,7 @@ function fakeDeps(phases: ActivityReadResult[], over: Partial<InterruptDeps> = {
 describe("interruptSubagent (core)", () => {
   it("interrupts an active subagent, confirms the stop, and stays parked without a message", async () => {
     const { deps, log } = fakeDeps([activity("active"), activity("active"), activity("waiting")]);
-    const out = await interruptSubagent({ name: "w" }, undefined, deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, undefined, deps);
     assert.equal(out.status, "interrupted");
     assert.equal(out.escapeSent, true);
     assert.equal(out.messageDelivered, false);
@@ -84,7 +85,7 @@ describe("interruptSubagent (core)", () => {
 
   it("delivers the message only after the stop is confirmed", async () => {
     const { deps, log } = fakeDeps([activity("active"), activity("active"), activity("active"), activity("waiting")]);
-    const out = await interruptSubagent({ name: "w" }, "  do X instead  ", deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, "  do X instead  ", deps);
     assert.equal(out.status, "interrupted");
     assert.equal(out.messageDelivered, true);
     assert.deepEqual(log, ["read:active", "escape", "read:active", "read:active", "read:waiting", "deliver:do X instead"]);
@@ -93,7 +94,7 @@ describe("interruptSubagent (core)", () => {
 
   it("reports failure, sends nothing more, and does not re-press Escape when the stop is not confirmed in time", async () => {
     const { deps, log } = fakeDeps([activity("active")]);
-    const out = await interruptSubagent({ name: "w" }, "new plan", deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, "new plan", deps);
     assert.equal(out.status, "not-confirmed");
     assert.equal(out.messageDelivered, false);
     assert.equal(log.filter((e) => e === "escape").length, 1);
@@ -104,7 +105,7 @@ describe("interruptSubagent (core)", () => {
 
   it("idle without a message: no Escape, nothing sent", async () => {
     const { deps, log } = fakeDeps([activity("waiting")]);
-    const out = await interruptSubagent({ name: "w" }, undefined, deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, undefined, deps);
     assert.equal(out.status, "idle");
     assert.deepEqual(log, ["read:waiting"]);
     assert.match(out.text, /nothing to interrupt/);
@@ -112,17 +113,17 @@ describe("interruptSubagent (core)", () => {
 
   it("idle with a message: no Escape, message delivered as a normal steer, and says so", async () => {
     const { deps, log } = fakeDeps([activity("waiting")]);
-    const out = await interruptSubagent({ name: "w" }, "next step", deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, "next step", deps);
     assert.equal(out.status, "idle");
     assert.equal(out.escapeSent, false);
     assert.equal(out.messageDelivered, true);
     assert.deepEqual(log, ["read:waiting", "deliver:next step"]);
-    assert.match(out.text, /still sent, the same as with subagent_message: typed into its pane/);
+    assert.match(out.text, /still sent, the same as with subagent_message: accepted/);
   });
 
   it("waiting on a question: nothing sent, points to subagent_message / ask_user_question", async () => {
     const { deps, log } = fakeDeps([activity("active")], { isAsking: () => true });
-    const out = await interruptSubagent({ name: "w" }, "x", deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
     assert.equal(out.status, "asking");
     assert.deepEqual(log, []);
     assert.match(out.text, /ask_question/);
@@ -131,7 +132,7 @@ describe("interruptSubagent (core)", () => {
 
   it("finished during the wait (auto-exit completed on its own): no message, result still arrives", async () => {
     const { deps, log } = fakeDeps([activity("active"), activity("done")]);
-    const out = await interruptSubagent({ name: "w" }, "x", deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
     assert.equal(out.status, "finished");
     assert.equal(log.some((e) => e.startsWith("deliver")), false);
     assert.match(out.text, /normal result is on the way/);
@@ -139,7 +140,7 @@ describe("interruptSubagent (core)", () => {
 
   it("already done: nothing to interrupt", async () => {
     const { deps, log } = fakeDeps([activity("done")]);
-    const out = await interruptSubagent({ name: "w" }, "x", deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
     assert.equal(out.status, "finished");
     assert.deepEqual(log, ["read:done"]);
   });
@@ -153,7 +154,7 @@ describe("interruptSubagent (core)", () => {
 
   it("refuses when the activity file can't be read", async () => {
     const { deps, log } = fakeDeps([{ ok: false, reason: "missing" }]);
-    const out = await interruptSubagent({ name: "w" }, "x", deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
     assert.equal(out.status, "unknown-state");
     assert.deepEqual(log, ["read:missing"]);
   });
@@ -164,7 +165,7 @@ describe("interruptSubagent (core)", () => {
         throw new Error("no such block");
       },
     });
-    const out = await interruptSubagent({ name: "w" }, "x", deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
     assert.equal(out.status, "error");
     assert.equal(out.escapeSent, false);
     assert.equal(log.some((e) => e.startsWith("deliver")), false);
@@ -179,14 +180,14 @@ describe("interruptSubagent (core)", () => {
         asking = true;
       },
     });
-    const out = await interruptSubagent({ name: "w" }, "x", deps);
+    const out = await interruptSubagent({ name: "w", inbox: true }, "x", deps);
     assert.equal(out.status, "asking");
     assert.equal(log.some((e) => e.startsWith("deliver")), false);
   });
 
   it("says nested children keep running when the agent can spawn", async () => {
     const { deps } = fakeDeps([activity("active"), activity("waiting")]);
-    const out = await interruptSubagent({ name: "w", canSpawn: true }, undefined, deps);
+    const out = await interruptSubagent({ name: "w", inbox: true, canSpawn: true }, undefined, deps);
     assert.match(out.text, /were not stopped/);
   });
 });
@@ -204,6 +205,7 @@ describe("handleSubagentInterrupt (name resolution, own session only)", () => {
       blockId: "block:pane-1",
       startTime: 0,
       sessionFile: join(dir, "worker.jsonl"),
+      inbox: join(dir, "inbox"),
       interactive: false,
       statusState: createStatusState({ source: "pi", startTimeMs: 0 }),
       ...overrides,
@@ -282,26 +284,33 @@ describe("handleSubagentInterrupt (name resolution, own session only)", () => {
     assert.equal(failed.has("worker"), false);
   });
 
-  it("the default deliver path pastes the message after a blank line (kept apart from restored steers)", async () => {
-    const restore = (await import("../pi-extension/subagents/rex.ts")).__setRexRunner(async (args) => {
+  it("the default deliver path uses the inbox; only Escape goes to the pane", async (t) => {
+    const calls: string[][] = [];
+    t.after((await import("../pi-extension/subagents/rex.ts")).__setRexRunner(async (args) => {
       calls.push(args);
       return { code: 0, stdout: "", stderr: "" };
-    });
-    const calls: string[][] = [];
-    try {
-      running.set("a1", makeRunning(legacyWorker("a1", dir)));
-      const { deps } = fakeDeps([activity("active"), activity("waiting")]);
-      delete (deps as any).deliver;
-      delete (deps as any).sendEscape;
-      const r = await testApi.handleSubagentInterrupt({ name: "worker", message: "new plan" }, { deps });
-      assert.equal(r.details.status, "interrupted");
-      const escapeAt = calls.findIndex((a) => a[0] === "send-key" && a.at(-1) === "escape");
-      const pasteAt = calls.findIndex((a) => a[0] === "api" && a.includes("block.event"));
-      assert.ok(escapeAt >= 0 && pasteAt > escapeAt, "Escape first, paste after");
-      const payload = JSON.parse(calls[pasteAt].at(-1)!);
-      assert.equal(payload.event.payload.text, "\n\nnew plan");
-    } finally {
-      restore();
+    }));
+    const live = liveWorker("a1", dir, join(dir, "worker.jsonl"));
+    t.after(live.stop);
+    running.set("a1", makeRunning(live.fields));
+    const { deps } = fakeDeps([activity("active"), activity("waiting")]);
+    delete (deps as any).deliver;
+    delete (deps as any).sendEscape;
+    const r = await testApi.handleSubagentInterrupt({ name: "worker", message: "new plan" }, { deps });
+    assert.equal(r.details.status, "interrupted");
+    assert.equal(r.details.messageDelivered, true);
+    assert.deepEqual(live.texts, ["new plan"]);
+    assert.deepEqual(calls.map((a) => [a[0], a.at(-1)]), [["send-key", "escape"]]);
+  });
+
+  it("an older worker gets no Escape: its pane may show another conversation", async () => {
+    running.set("a1", makeRunning({ ...legacyWorker("a1", dir, "active"), inbox: undefined }));
+    for (const message of [undefined, "new plan"]) {
+      const { deps, log } = fakeDeps([activity("active"), activity("waiting")]);
+      const r = await testApi.handleSubagentInterrupt({ name: "worker", message }, { deps });
+      assert.equal(r.details.status, "unsupported");
+      assert.match(r.details.error, /older version.*Nothing was sent.*press Escape there/);
+      assert.deepEqual(log, []);
     }
   });
 

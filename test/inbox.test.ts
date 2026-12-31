@@ -3,7 +3,7 @@
  * the parent's steering on top. Failures are injected where one side stops:
  * before accepting, after accepting, and while the transcript is written.
  */
-import { afterEach, describe, it, test, type TestContext } from "node:test";
+import { after, afterEach, before, describe, it, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
@@ -12,13 +12,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  createInbox, INBOX_ENTRY, inboxDir, listInbox, MAX_MESSAGE_BYTES, MAX_PENDING, messageState, moveMessage, pendingCount,
+  createInbox, INBOX_ENTRY, inboxDir, listInbox, lostMessage, MAX_MESSAGE_BYTES, MAX_PENDING, messageState, moveMessage, pendingCount,
   postMessage, processInstance, readMessage, removeInbox, servingProcessAlive, settleInbox, transcriptMessages, withdrawMessage, type InboxAddress, type PostOptions,
 } from "../pi-extension/subagents/inbox.ts";
 import { InboxWorker } from "../pi-extension/subagents/inbox-worker.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 import { createWorkspace, git } from "../pi-extension/subagents/director/worktree.ts";
+import { __setRexRunner } from "../pi-extension/subagents/rex.ts";
 import { createStatusState } from "../pi-extension/subagents/status.ts";
 import { legacyWorker } from "./legacy-worker.ts";
 
@@ -857,41 +858,37 @@ describe("the parent's side", () => {
     id: "r1", name: "w", task: "", blockId: "block:1", startTime: 0, inbox: s.dir, sessionFile: s.session,
     registryDir: "/artifacts/p1", ...legacyWorker("r1", s.root), ...over,
   });
-  const typed: string[] = [];
-  const type = async (_block: string, text: string) => { typed.push(text); };
+  /** Everything Rex was asked to do: a pane is never typed into. */
+  const rexCalls: string[][] = [];
+  before(() => { restoreRex = __setRexRunner(async (args) => { rexCalls.push(args); return { code: 0, stdout: "", stderr: "" }; }); });
+  after(() => { restoreRex(); assert.deepEqual(rexCalls, []); });
+  let restoreRex: () => void;
 
   it("never types into the pane of a worker with an inbox, whatever happens", async (t) => {
-    typed.length = 0;
     const s = setup(t);
     s.serve().close();
-    const r = await parentApi.steerSubagent(running(s), "hi", type);
+    const r = await parentApi.steerSubagent(running(s), "hi");
     assert.match(r.error, /NOT delivered.*finished and is exiting/);
     rmSync(s.dir, { recursive: true });
-    assert.match((await parentApi.steerSubagent(running(s), "hi", type)).error, /was not sent/);
-    assert.deepEqual(typed, []);
+    assert.match((await parentApi.steerSubagent(running(s), "hi")).error, /was not sent/);
   });
 
-  it("types to older workers only while their process is known to be reading", async (t) => {
-    typed.length = 0;
+  it("an older worker or Claude Code is never typed to, however ready it looks; the refusal says what to do instead", async (t) => {
     const s = setup(t);
-    const old = running(s, { inbox: undefined });
-    const code = join(s.root, "code");
-    const refused = async (over: object) => assert.match((await parentApi.steerSubagent(register({ ...old, ...over }), "hi", type)).error, /Nothing was sent.*(cannot be confirmed|not reading input)/);
-    await refused({ pidFile: undefined });
-    await refused({ launchScriptFile: "/some/other/script.sh" }); // the PID was reused
-    await refused({ activityFile: join(s.root, "missing") });
-    writeFileSync(code, "0\n");
-    await refused({ exitCodeFile: code });
-    assert.deepEqual(typed, []);
-
-    assert.deepEqual(await parentApi.steerSubagent(register(old), "hi", type), { ok: true });
-    await parentApi.steerSubagent(old, "!rm -rf /", type);
-    await parentApi.steerSubagent(register({ ...old, cli: "claude", activityFile: undefined }), "/quit", type);
-    assert.deepEqual(typed.map((x) => x.trim()), ["hi", "Message:\n!rm -rf /", "Message:\n/quit"]);
+    const old = running(s, { inbox: undefined, statusState: createStatusState({ source: "pi", startTimeMs: 0 }) });
+    for (const phase of ["waiting", "active"] as const) {
+      register({ ...old, ...legacyWorker("r1", s.root, phase) });
+      const r = await parentApi.handleSubagentSteer({ name: "w", message: "!rm -rf /" });
+      assert.match(r.content[0].text, /Nothing was sent.*older version.*which conversation.*ask the user to enter the message in its pane.*once this run has ended, the same subagent_message call resumes/);
+      assert.equal(r.details.delivery, "manual");
+      assert.ok(r.details.error);
+    }
+    register({ ...old, cli: "claude", activityFile: undefined });
+    const { error } = await parentApi.steerSubagent(parentApi.runningSubagents.get("r1"), "/quit");
+    assert.match(error, /Nothing was sent.*Claude Code.*which conversation.*in its pane.*new subagent; a Claude Code run can't be resumed by name/);
   });
 
   it("sends nothing once an isolated worker's checkout is not its own", async (t) => {
-    typed.length = 0;
     const s = setup(t);
     const repo = join(s.root, "repo");
     mkdirSync(repo);
@@ -908,12 +905,11 @@ describe("the parent's side", () => {
     for (const other of [{ owner: "x" }, { session: "p2" }, { task: "T2" }]) {
       const wrong = { ...run, director: { ...run.director, workspace: { ...workspace, ...other } } };
       for (const inbox of [run.inbox, undefined]) { // typing to an older worker is checked just the same
-        const r = await parentApi.steerSubagent(register({ ...wrong, inbox }), "go", type);
+        const r = await parentApi.steerSubagent(register({ ...wrong, inbox }), "go");
         assert.match(r.error, /was not sent: Refused isolated workspace/);
       }
     }
     register(run);
-    assert.deepEqual(typed, []);
     renameSync(workspace.path, `${workspace.path}-moved`);
     assert.match((await parentApi.steerSubagent(run, "go on")).error, /was not sent/);
     assert.equal(listInbox(s.dir).length, 2);
@@ -985,7 +981,7 @@ describe("the parent's side", () => {
     const id = r.put(1, "read", "deploy");
     r.finish();
     r.prune();
-    assert.equal(parentApi.lostOutcome(r.artifacts, r.s.session, "deploy"), id);
+    assert.deepEqual(parentApi.lostOutcome(r.artifacts, r.s.session, "deploy"), { id, state: "read" });
     assert.equal(parentApi.lostOutcome(r.artifacts, r.s.session, "something else"), undefined);
     assert.equal(parentApi.lostOutcome(r.artifacts, "/another.jsonl", "deploy"), undefined);
     r.entries.push({ type: "message", message: { role: "toolResult", details: { messageId: id } } });
@@ -1001,11 +997,108 @@ describe("the parent's side", () => {
     assert.equal(lost(), undefined, "it ended before reading it: resuming again is right");
     r.s.persist({ type: "message", message: { role: "user", content: [{ type: "text", text: "<file name=\"x\">\ncarry \"on\"\n</file>" }] } });
     r.finish();
-    assert.equal(lost(), "r1");
+    assert.deepEqual(lost(), { id: "r1", state: "read" });
     r.entries.push({ type: "message", message: { role: "toolResult", details: { id: "r1", status: "started" } } });
     assert.equal(lost(), undefined);
     r.prune();
     assert.ok(!existsSync(r.dir));
+  });
+
+  /** The next run of the same conversation, live: only the parent-side lookup differs from any other live run. */
+  function nextRun(r: ReturnType<typeof endedRun>, over: object = {}) {
+    const dir = inboxDir(r.artifacts, "r2");
+    createInbox(dir, { ...r.run, resumedWith: "a different follow-up", entriesBefore: 1 });
+    const me = { ...r.s.me, run: "r2" };
+    const texts: string[] = [];
+    const entries: any[] = [];
+    const worker = new InboxWorker({
+      sendMessage(m: any) { texts.push(m.content); entries.push({ type: "custom_message", ...m }); r.s.persist(entries.at(-1)); },
+    } as any, dir, me, { question: () => "q1", accepted() {}, rejected() {} });
+    r.s.workers.push(worker);
+    worker.start(r.s.ctx, "reload");
+    const run = running(r.s, { id: "r2", inbox: dir, registryDir: r.artifacts, statusState: createStatusState({ source: "pi", startTimeMs: 0 }), ...over });
+    return { run, texts, files: () => listInbox(dir).length, send: (message: string, opts?: object) => parentApi.handleSubagentSteer({ name: "w", message }, opts) };
+  }
+
+  it("a message an earlier run read, unknown to its sender, is not sent to the live run; the next repeat is", async (t) => {
+    const r = endedRun(t);
+    const id = r.put(1, "read", "deploy");
+    r.finish();
+    const live = nextRun(r);
+    const retry = await live.send("deploy");
+    assert.match(retry.content[0].text, /an earlier run of it read it.*NOT sent again.*send it once more/);
+    assert.deepEqual(retry.details, { id: "r2", name: "w", status: "steered", delivery: "read", earlier: true, messageId: id });
+    assert.equal(live.files(), 0);
+    taken({ state: (await live.send("something else")).details.delivery });
+    taken({ state: (await live.send("deploy")).details.delivery });
+    assert.deepEqual(live.texts, ["something else", "deploy"]);
+  });
+
+  it("an aborted repeat teaches the sender nothing, and an answer to the live run's own question is not a repeat", async (t) => {
+    const r = endedRun(t);
+    r.put(1, "read", "yes");
+    r.finish();
+    const live = nextRun(r);
+    const abort = new AbortController();
+    const cut = live.send("yes", { signal: abort.signal });
+    abort.abort();
+    await cut;
+    assert.equal(live.files(), 0);
+    taken({ state: (await live.send("yes", { answer: "q1" })).details.delivery });
+    assert.equal((await live.send("yes ")).details.earlier, true, "still unknown to the model");
+  });
+
+  it("what an earlier run was resumed with is recognized while a later run is live", async (t) => {
+    const r = endedRun(t);
+    createInbox(r.dir, { ...r.run, resumedWith: "migrate", entriesBefore: 1 });
+    r.s.persist({ type: "message", message: { role: "user", content: [{ type: "text", text: "migrate" }] } });
+    r.finish();
+    const live = nextRun(r);
+    assert.equal((await live.send("migrate")).details.messageId, "r1");
+    assert.equal(live.files(), 0);
+  });
+
+  it("an earlier outcome that can't be told is not replayed, and its record outlives the note about it", async (t) => {
+    const r = endedRun(t);
+    const id = r.put(1, "accepted", "deploy");
+    appendFileSync(r.s.session, `{"type":"custom_message","customType":"${INBOX_ENTRY}","content":"dep`);
+    r.finish();
+    assert.match(r.sent[0][0].content, /delivery uncertain/);
+    r.flush();
+    r.prune();
+    assert.ok(existsSync(r.dir), "the cut-off call itself never got an outcome");
+    appendFileSync(r.s.session, "\n");
+    const live = nextRun(r);
+    const retry = await live.send("deploy");
+    assert.match(retry.content[0].text, /UNCERTAIN.*NOT sent again.*Look for its effects first/);
+    assert.deepEqual([retry.details.delivery, retry.details.messageId], ["uncertain", id]);
+    assert.equal(live.files(), 0);
+    r.entries.push({ type: "message", message: { role: "toolResult", details: retry.details } });
+    r.prune();
+    assert.ok(!existsSync(r.dir));
+  });
+
+  it("lost messages: certain, unknown and never read are told apart", async (t) => {
+    const r = endedRun(t);
+    const lost = (text: string, alive: boolean | null) => lostMessage(r.dir, text, { alive: () => alive, sessionFile: r.s.session }, () => false)?.state;
+    r.put(1, "accepted", "a");
+    r.put(2, "new", "b");
+    r.put(3, "withdrawn", "c");
+    assert.deepEqual(["a", "b", "c", "d"].map((x) => lost(x, false)), [undefined, undefined, undefined, undefined], "resending is right");
+    assert.deepEqual(["a", "b", "c", "d"].map((x) => lost(x, null)), ["uncertain", "uncertain", undefined, undefined], "its process may still run");
+  });
+
+  it("new instructions of an interrupt that an earlier run already read are not reported as delivered", async (t) => {
+    const r = endedRun(t);
+    r.put(1, "read", "new plan");
+    r.finish();
+    const live = nextRun(r);
+    const out = await parentApi.handleSubagentInterrupt({ name: "w", message: "new plan" }, { deps: {
+      readActivity: () => ({ ok: true, activity: { phase: "waiting" } }), isAsking: () => false,
+    } });
+    assert.equal(out.details.messageDelivered, false);
+    assert.match(out.content[0].text, /NOT sent again/);
+    assert.equal(live.files(), 0);
   });
 
   it("an outcome that was returned but not saved yet still needs the inbox", (t) => {
@@ -1067,7 +1160,7 @@ describe("the parent's side", () => {
     const run = running(s);
     let release = () => {};
     const first = parentApi.inOrder(run, () => new Promise<void>((r) => { release = r; }));
-    const second = parentApi.steerSubagent(run, "too late", type);
+    const second = parentApi.steerSubagent(run, "too late");
     await pause(1);
     parentApi.runningSubagents.delete(run.id);
     release();
@@ -1089,7 +1182,7 @@ describe("the parent's side", () => {
         setTimeout(() => { worker.runEnded(); s.idle = true; worker.settled(true); phase = "waiting"; }, 50);
       },
     } });
-    const message = parentApi.steerSubagent(run, "meanwhile", type);
+    const message = parentApi.steerSubagent(run, "meanwhile");
     assert.equal((await interrupt).details.status, "interrupted");
     assert.ok((await message).ok);
     s.idle = true;

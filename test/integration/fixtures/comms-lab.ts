@@ -8,7 +8,7 @@
  * nothing costs money or touches the user's sessions. `LAB_EXTENSION` points
  * the lab at another checkout, to compare versions with the same script.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn as spawnProcess } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
@@ -103,7 +103,7 @@ const AGENTS = {
 
 export class CommsLab {
   readonly provider = new LabProvider();
-  readonly sessionId = `lab${Date.now().toString(36)}`;
+  readonly sessionId: string;
   /** Messages the extension sent to the parent conversation. */
   readonly sent: Array<{ at: number; message: any; options: any }> = [];
   /** The parent's transcript: tool results and extension messages. Survives a restart. */
@@ -117,6 +117,10 @@ export class CommsLab {
   agentDir!: string;
   mod: any;
   ctx: any;
+
+  constructor(sessionId = `lab${Date.now().toString(36)}`) {
+    this.sessionId = sessionId;
+  }
 
   async start(): Promise<void> {
     this.env = createTestEnv("comms-lab");
@@ -141,9 +145,18 @@ export class CommsLab {
       PI_REX_SUBAGENTS_STATE_DIR: join(this.env.dir, "state"),
     });
     process.chdir(this.env.dir);
-    const parentFile = join(this.agentDir, "sessions", `${this.sessionId}.jsonl`);
-    writeFileSync(parentFile, JSON.stringify({ type: "session", id: this.sessionId, cwd: this.env.dir }) + "\n");
-    this.ctx = {
+    writeFileSync(this.parentFile, JSON.stringify({ type: "session", id: this.sessionId, cwd: this.env.dir }) + "\n");
+    this.ctx = this.context();
+    await this.load();
+  }
+
+  private get parentFile(): string {
+    return join(this.agentDir, "sessions", `${this.sessionId}.jsonl`);
+  }
+
+  private context(): any {
+    const { parentFile } = this;
+    return {
       cwd: this.env.dir, mode: "print", hasUI: false, isIdle: () => true,
       ui: new Proxy({}, { get: (_t, key) => key === "notify" ? (m: string) => this.notices.push(m) : () => undefined }),
       sessionManager: {
@@ -153,7 +166,36 @@ export class CommsLab {
         getBranch: () => this.entries, getEntries: () => this.entries,
       },
     };
+  }
+
+  /** In another process: be the parent of a lab that has unloaded its own. */
+  async takeOver(dir: string, entries: any[]): Promise<void> {
+    this.env = { dir } as TestEnv;
+    this.agentDir = join(dir, "agent-dir");
+    this.entries.push(...entries);
+    this.ctx = this.context();
     await this.load();
+  }
+
+  /**
+   * A parent in a process of its own makes this call and is killed (SIGKILL) as
+   * soon as `when` holds. What it leaves is what a crash leaves: no shutdown, and
+   * no outcome in its transcript. `load()` afterwards is the restarted parent.
+   */
+  async crashDuring(name: string, params: object, when: () => unknown): Promise<void> {
+    await this.unload();
+    const input = join(this.env.dir, "crash-parent.json");
+    writeFileSync(input, JSON.stringify({ sessionId: this.sessionId, dir: this.env.dir, entries: this.entries, name, params }));
+    const parent = spawnProcess(process.execPath, ["--no-warnings", join(import.meta.dirname, "crash-parent.ts"), input], { stdio: ["ignore", "ignore", "pipe"] });
+    let errors = "";
+    parent.stderr.on("data", (chunk) => (errors += chunk));
+    const gone = new Promise<string | null>((resolve) => parent.once("exit", (_code, signal) => resolve(signal)));
+    try {
+      await this.until(when, `the moment to crash the parent\n${errors}`);
+    } finally {
+      parent.kill("SIGKILL");
+    }
+    if ((await gone) !== "SIGKILL") throw new Error(`The parent was not killed, it ended by itself:\n${errors}`);
   }
 
   /** Load the extension as a parent pi would. Again after `unload()`: a restarted parent. */

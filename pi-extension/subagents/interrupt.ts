@@ -6,8 +6,7 @@
  * Mechanism: press Escape once in the subagent's pane, exactly as a user would.
  * pi aborts the run on Escape: the running tool call is cancelled and its
  * process tree killed. Messages the subagent accepted but had not read stay in
- * its inbox queue (inbox-worker.ts); without an inbox, pi puts queued steers
- * back into the input box. The
+ * its inbox queue (inbox-worker.ts). The
  * child's `agent_settled` handler parks an aborted run as `waiting` without
  * auto-exiting, so no result is sent to the parent.
  *
@@ -34,7 +33,7 @@ export interface InterruptTarget {
   cli?: string;
   /** The subagent's agent definition lets it spawn subagents of its own. */
   canSpawn?: boolean;
-  /** It accepts messages through its inbox: they wait there, not in pi's queue. */
+  /** It has an inbox. Without one its pane may show another conversation, so no key is sent. */
   inbox?: boolean;
 }
 
@@ -57,7 +56,7 @@ export type InterruptStatus =
   | "finished" // the subagent finished (or is exiting) on its own
   | "asking" // parked on ask_question; nothing sent
   | "not-confirmed" // Escape sent, but no stop seen within the time limit
-  | "unsupported" // Claude Code subagent
+  | "unsupported" // Claude Code subagent, or one from an older version
   | "unknown-state" // activity file unreadable; nothing sent
   | "error"; // Rex failure
 
@@ -76,15 +75,10 @@ function describeActivity(a: SubagentActivityState): string {
 }
 
 /** What happened to the message, given how far its delivery is known. */
-const sentAs = (target: InterruptTarget, sent: { delivery?: { state: string } }) =>
-  !target.inbox ? "typed into its pane (this subagent can't confirm it)"
-    : sent.delivery?.state === "queued" ? "saved, but it has not accepted them yet"
-      : "accepted";
+const sentAs = (sent: { delivery?: { state: string } }) =>
+  sent.delivery?.state === "queued" ? "saved, but it has not accepted them yet" : "accepted";
 
-const queuedNote = (target: InterruptTarget) =>
-  target.inbox
-    ? "Any `subagent_message` texts it had accepted but not read yet are kept"
-    : "Any `subagent_message` texts it had not picked up yet were put back in its input box by pi";
+const QUEUED_NOTE = "Any `subagent_message` texts it had accepted but not read yet are kept";
 
 function childrenNote(target: InterruptTarget): string {
   return target.canSpawn
@@ -112,7 +106,14 @@ export async function interruptSubagent(
     return out(
       "unsupported",
       `"${name}" is a Claude Code subagent. subagent_interrupt only supports pi subagents, because it confirms the stop from pi's activity file. ` +
-        `Nothing was sent. Use subagent_message to steer it, or ask the user to press Escape in its pane.`,
+        `Nothing was sent. Ask the user to press Escape in its pane.`,
+    );
+  }
+  if (!target.inbox) {
+    return out(
+      "unsupported",
+      `"${name}" was started by an older version of this extension, so it can't be verified which conversation its pane shows now, and Escape could stop the wrong one. ` +
+        `Nothing was sent. Ask the user to look at its pane and press Escape there, or wait for its result.`,
     );
   }
 
@@ -157,7 +158,7 @@ export async function interruptSubagent(
     }
     return out(
       "idle",
-      `"${name}" was not working (it was ${phase}), so nothing was interrupted. Your instructions were still sent, the same as with subagent_message: ${sentAs(target, sent)}. ` +
+      `"${name}" was not working (it was ${phase}), so nothing was interrupted. Your instructions were still sent, the same as with subagent_message: ${sentAs(sent)}. ` +
         `Wait for its next result.`,
       false,
       true,
@@ -218,7 +219,7 @@ export async function interruptSubagent(
   if (!message) {
     return out(
       "interrupted",
-      `${stoppedNote} It is parked, waiting. ${queuedNote(target)}; they will be sent together with your next message. ` +
+      `${stoppedNote} It is parked, waiting. ${QUEUED_NOTE}; they will be sent together with your next message. ` +
         `Continue it with subagent_message({ name: "${name}", message }).`,
       true,
     );
@@ -235,7 +236,7 @@ export async function interruptSubagent(
   }
   return out(
     "interrupted",
-    `${stoppedNote} Your new instructions were ${sentAs(target, sent)}, after the stop. ${queuedNote(target)} and go ahead of your message, in the same turn. ` +
+    `${stoppedNote} Your new instructions were ${sentAs(sent)}, after the stop. ${QUEUED_NOTE} and go ahead of your message, in the same turn. ` +
       `Wait for its next result.`,
     true,
     true,

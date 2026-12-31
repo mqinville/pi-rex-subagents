@@ -472,13 +472,24 @@ export function settleInbox(dir: string, probe: WorkerProbe): Unread[] {
   });
 }
 
-/** The message with this text that a run read although its sender never learned so. */
-export function unreportedRead(dir: string, text: string, reported: (id: string) => boolean): string | undefined {
+/** A message whose sender never learned what became of it. */
+export interface Lost {
+  id: string;
+  /** read: that run has it in its conversation. uncertain: that can't be told. */
+  state: "read" | "uncertain";
+}
+
+/** The latest message with this text that a run read, or may have read, although its sender never learned so. */
+export function lostMessage(dir: string, text: string, probe: WorkerProbe, reported: (id: string) => boolean): Lost | undefined {
   try {
-    return listInbox(dir).findLast((m) => m.state === "read" && contentOf(dir, m)?.text === text && !reported(m.id))?.id;
-  } catch {
-    return undefined;
-  }
+    for (const m of listInbox(dir).toReversed()) {
+      if (reported(m.id) || contentOf(dir, m)?.text !== text) continue;
+      const { state } = messageState(dir, m.id, probe);
+      if (state === "failed" || (state === "queued" && probe.alive() === false)) continue;
+      return { id: m.id, state: state === "read" ? "read" : "uncertain" };
+    }
+  } catch {}
+  return undefined;
 }
 
 /** Messages waiting to be accepted or read. */

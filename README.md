@@ -145,8 +145,8 @@ subagent_message({ name: "scout", message: "Also check the auth middleware" });
 ```
 
 - **Running.** The message goes to a private inbox of that exact run, not through the terminal, and the result says what became of it: **accepted** by the process it was meant for (it reads it at its next turn boundary), **queued** while it is still starting, **not delivered** with the reason, or **uncertain**. Accepted is not done: the completion still comes back as a steer message. It arrives as plain text, so a leading `/` or `!` runs nothing, and what you have typed in the pane stays there, unsent. If a run ends without reading a message, the parent is told.
-- **Never sent twice.** Nothing is resent automatically or typed as a fallback. If the parent repeats a message that is still unread, or whose outcome it never learned (an aborted call, a crash), it is recognized as the same one.
-- **Started by an older version, or `cli: claude`.** The message is pasted into the pane as before, only while its program is known to be running, and reported as **typed, not confirmed**.
+- **Never sent twice.** Nothing is resent automatically or typed as a fallback. If the parent repeats a message that is still unread, or whose outcome it never learned (an aborted call, a crash), it is recognized as the same one, also when a later run of that sub-agent is already live. If it can't be told whether it was read, the parent is told so and nothing is sent.
+- **Started by an older version, or `cli: claude`.** **Nothing is sent while it runs.** It has no inbox, and its pane may show another conversation (`/new`, `/resume`, `/clear`) without any way to tell, so a pasted message could land in your own chat. Earlier versions did paste it. You can still type in the pane yourself, and its result still arrives. Once an older pi sub-agent has ended, `subagent_message` resumes it as usual; for Claude Code, start a new sub-agent.
 - **Finished.** The session is resumed with the message as the follow-up task, like a fresh spawn: fire-and-forget, always autonomous, with the result steered back later. A failed sub-agent's old pane is replaced.
 
 States, guarantees, limits, recovery and measurements: [docs/messaging.md](docs/messaging.md).
@@ -165,9 +165,9 @@ subagent_interrupt({ name: "researcher", message: "Skip /tmp; search only the re
 - **How.** It presses Escape once in the sub-agent's pane, as you would. pi aborts the turn and the running tool call (its process is killed). The session and pane stay. An auto-exit sub-agent does not exit and nothing is reported to the parent: it parks as `waiting`.
 - **Confirmed, never assumed.** It reports success only after the sub-agent's activity file shows the turn stopped. If that doesn't happen within 8 seconds it reports failure, sends nothing else, and doesn't press Escape again.
 - **`message`** is sent only after the stop is confirmed, the same way as `subagent_message`. Without it the sub-agent stays parked until a `subagent_message`. Other messages to it wait until the interrupt is done.
-- **Unread messages aren't lost.** Messages the sub-agent had accepted but not read wait with it, and go ahead of the next one, in the same turn. (Without an inbox, pi moves them back into its input box and they are submitted with the next message.)
+- **Unread messages aren't lost.** Messages the sub-agent had accepted but not read wait with it, and go ahead of the next one, in the same turn.
 - **Nothing to interrupt.** An idle sub-agent gets no Escape; a given `message` is still sent as a normal one, and the result says so. A sub-agent waiting on `ask_question` is refused (answer it instead), and so is a finished one (`subagent_message` resumes it).
-- **Limits.** Only your own running sub-agents, by name. Sub-agents it spawned itself keep running. Claude Code sub-agents (`cli: claude`) are refused, since the stop can't be confirmed for them. It is never called automatically.
+- **Limits.** Only your own running sub-agents, by name. Sub-agents it spawned itself keep running. Claude Code sub-agents (`cli: claude`) are refused, since the stop can't be confirmed for them, and so are ones started by an older version, whose pane may show another conversation. It is never called automatically.
 
 ### Checking on a sub-agent
 
@@ -226,7 +226,7 @@ ask_question({
 The parent gets a `subagent_question` message with the question and the suggestions, then:
 
 1. If the user's instructions, the conversation or the code already settle it, or it's something the parent should handle (a missing tool, say), it answers with `subagent_message({ name, message })` without interrupting you.
-2. Otherwise it calls `ask_user_question` with `subagent: "<name>"`, reusing, improving or replacing the suggestions. The picker opens in **your main pane** (never in the sub-agent's), and your answer is sent to the sub-agent word for word by the extension. The parent is told it was already delivered. An answer only counts for the question it was given to: if that one was answered in the pane meanwhile, it is refused.
+2. Otherwise it calls `ask_user_question` with `subagent: "<name>"`, reusing, improving or replacing the suggestions. The picker opens in **your main pane** (never in the sub-agent's), and your answer is sent to the sub-agent word for word by the extension. The parent is told it was already delivered. An answer only counts for the question it was given to: if that one was answered in the pane meanwhile, it is refused. If it can't be delivered (an [older sub-agent](#messaging), for example), the parent gets it back in full with what to do, and you aren't asked again.
 
 While the question is unanswered, the sub-agent reports its own [program status](https://www.superlogical.com/rex/docs/build/program-status) record (`id=pi-subagent.question`, `state=blocked`, `kind=question`, with the question's first line as the message), so Rex shows the pane as needing attention. The record clears as soon as an answer arrives by any route. pi's own working/done/error status (its root record) is untouched. The sub-agent also keeps a `<session>.asking` marker until it is answered; the parent watches it to notice an answer typed in the sub-agent's pane.
 
@@ -328,7 +328,7 @@ You are a specialized agent that does X...
 | `interactive` | boolean | If `true`, stall/recovery notices and long-tool alerts don't wake the parent |
 | `cwd` | string | Default working directory |
 | `disable-model-invocation` | boolean | Hide from `subagents_list`; still spawnable by explicit name |
-| `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi |
+| `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi. The parent gets its result but can't message, interrupt or resume it; type in its pane instead (see [Messaging](#messaging)) |
 
 ### auto-exit
 

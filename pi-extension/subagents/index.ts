@@ -29,7 +29,6 @@ import {
   forgetSubagentBlock,
   getView,
   isRexAvailable,
-  pasteAndSubmit,
   placedBlockIds,
   sendKey,
   pruneOwnedBlocks,
@@ -78,15 +77,17 @@ import {
   inboxDir,
   inboxRuns,
   listInbox,
+  lostMessage,
   pendingCount,
   postMessage,
   readRun,
   removeInbox,
   servingProcessAlive,
   settleInbox,
-  unreportedRead,
   type Delivery,
   type InboxRun,
+  type Lost,
+  type Unread,
   type WorkerProbe,
 } from "./inbox.ts";
 import { interruptSubagent, type InterruptDeps } from "./interrupt.ts";
@@ -1536,16 +1537,6 @@ function resolveRunningByName(name: string):
   return { error: `Ambiguous subagent name "${requestedName}". Matches: ${candidates}` };
 }
 
-type SteerSender = (blockId: string, text: string) => Promise<void> | void;
-
-/**
- * Put in front of every steer. When pi aborts a run (Escape, or
- * subagent_interrupt) it moves still-queued steers back into the input box; a
- * later paste would otherwise be glued onto that text with no space. pi trims
- * what it submits, so on an empty input box this changes nothing.
- */
-const STEER_SEPARATOR = "\n\n";
-
 const processAlive = (running: Pick<RunningSubagent, "pidFile" | "launchScriptFile">) =>
   launchProcessAlive(running.pidFile, running.launchScriptFile);
 
@@ -1597,19 +1588,30 @@ function readResumeText(run: InboxRun, text: string): boolean {
 }
 
 /**
- * Id of a message with this text that an ended run of the conversation read,
- * while its sender never learned so. Sent to it live, or by resuming it.
+ * A message with this text that an earlier run of the conversation read, or may
+ * have read, while its sender never learned so. Sent to it live, or by resuming
+ * it. `current` is the run that is live now: its own inbox knows its repeats.
  */
-function lostOutcome(artifactDir: string, sessionFile: string, text: string): string | undefined {
+function lostOutcome(artifactDir: string, sessionFile: string, text: string, current?: string): Lost | undefined {
   for (const id of inboxRuns(artifactDir)) {
+    if (id === current) continue;
     const dir = inboxDir(artifactDir, id);
     const run = readRun(dir);
     if (run?.sessionFile !== sessionFile) continue;
-    const message = unreportedRead(dir, text, messageReported) ?? (readResumeText(run, text) && !messageReported(id) ? id : undefined);
-    if (message) return message;
+    const lost = lostMessage(dir, text, workerProbe(run, dir), messageReported)
+      ?? (readResumeText(run, text) && !messageReported(id) ? { id, state: "read" as const } : undefined);
+    if (lost) return lost;
   }
   return undefined;
 }
+
+/** What to tell the model that repeated such a message. From then on it knows, so the next repeat is on purpose. */
+const lostText = (name: string, { state }: Pick<Lost, "state">) =>
+  state === "read"
+    ? `You already sent this message to "${name}"; an earlier run of it read it and has ended since. It was NOT sent again and nothing was resumed. ` +
+      `That run's result was delivered separately. If you do want it repeated, send it once more.`
+    : `You already sent this message to "${name}", and it is UNCERTAIN whether the earlier run it went to read it. It was NOT sent again and nothing was resumed. ` +
+      `Look for its effects first (subagent_status, or the text in its session file). If it is missing, send it once more.`;
 
 /** A process that still writes this conversation, although its run was given up. */
 function survivingRun(artifactDir: string, sessionFile: string): string | undefined {
@@ -1619,8 +1621,10 @@ function survivingRun(artifactDir: string, sessionFile: string): string | undefi
   });
 }
 
-type Steered = { ok: true; delivery?: Delivery; resumed?: true };
-type SteerResult = Steered | { error: string; delivery?: Delivery };
+/** `earlier`: nothing was sent, because an earlier run had, or may have, this message. */
+type Steered = { ok: true; delivery?: Delivery; resumed?: true; earlier?: Lost };
+/** `manual`: only the user can say this, in the pane. */
+type SteerResult = Steered | { error: string; delivery?: Delivery; manual?: true };
 interface SteerOptions {
   /** Id of the question this answers. */
   answer?: string;
@@ -1635,14 +1639,14 @@ function inOrder<T>(running: RunningSubagent, fn: () => Promise<T>): Promise<T> 
 }
 
 /** Send a message to a running subagent, after any other that is still on its way to it. */
-const steerSubagent = (running: RunningSubagent, message: string, send: SteerSender = pasteAndSubmit, opts: SteerOptions = {}) =>
-  inOrder(running, () => steerNow(running, message.trim(), send, opts));
+const steerSubagent = (running: RunningSubagent, message: string, opts: SteerOptions = {}) =>
+  inOrder(running, () => steerNow(running, message.trim(), opts));
 
 /**
  * The message goes to the run's inbox, where that process accepts or refuses
- * it; see inbox.ts for what the states mean. Runs without an inbox are typed to.
+ * it; see inbox.ts for what the states mean. Without an inbox nothing is sent.
  */
-async function steerNow(running: RunningSubagent, text: string, send: SteerSender, opts: SteerOptions): Promise<SteerResult> {
+async function steerNow(running: RunningSubagent, text: string, opts: SteerOptions): Promise<SteerResult> {
   // Both can have changed while it waited for its turn.
   if (opts.signal?.aborted) return { error: `The call was aborted; nothing was sent to "${running.name}".` };
   if (runningSubagents.get(running.id) !== running) {
@@ -1653,10 +1657,16 @@ async function steerNow(running: RunningSubagent, text: string, send: SteerSende
   let delivery: Delivery;
   try {
     if (workspace) checkWorkspace(workspace, { session: parent, owner: running.name, taskId }, validateOwnership);
-    if (!running.inbox) return await typeIntoPane(running, text, send);
+    if (!running.inbox) return manualOnly(running);
     if (readRun(running.inbox)?.resumedWith === text && !messageReported(running.id)) {
       if (!opts.signal?.aborted) reportedMessages.add(running.id);
       return { ok: true, resumed: true };
+    }
+    // An answer is only for the question this very run is asking.
+    const earlier = opts.answer || !running.registryDir ? undefined : lostOutcome(running.registryDir, running.sessionFile, text, running.id);
+    if (earlier) {
+      if (!opts.signal?.aborted) reportedMessages.add(earlier.id);
+      return { ok: true, earlier };
     }
     delivery = await postMessage(
       running.inbox,
@@ -1684,67 +1694,50 @@ async function steerNow(running: RunningSubagent, text: string, send: SteerSende
 }
 
 /**
- * For subagents without an inbox: one bracketed paste followed by Enter, so a
- * multi-line message arrives as a single message. Rex accepting the keystrokes
- * says nothing about the subagent, so this only types where its program is
- * known to be reading, and never claims delivery.
+ * Without an inbox (started by an older version, or Claude Code) nothing says
+ * which conversation the pane shows: /new, /resume, /fork or /clear change it,
+ * and neither the process nor the activity file shows that. Text typed there
+ * could reach the user's own conversation, or a shell. So only the user can.
  */
-async function typeIntoPane(running: RunningSubagent, message: string, send: SteerSender): Promise<SteerResult> {
-  const refuse = (why: string) => ({ error: `Nothing was sent to subagent "${running.name}": ${why}` });
-  if (readExitCodeFile(running.exitCodeFile) !== null || processAlive(running) !== true) {
-    return refuse("its process has ended or cannot be confirmed, so the text could reach a shell. If it finished, its result is on the way, and after that the same call resumes it.");
-  }
-  if (running.cli !== "claude") {
-    const read = readRunningActivity(running);
-    if (!read.ok || (read.activity.phase !== "active" && read.activity.phase !== "waiting")) {
-      return refuse(`it is not reading input (${read.ok ? read.activity.phase : `activity file ${read.reason}`}). Try again once it is active or waiting.`);
-    }
-  }
-  // Typed text can be a command: `!…` runs in a shell, `/quit` exits.
-  const text = message.trim();
-  try {
-    await send(running.blockId, STEER_SEPARATOR + (/^[!/]/.test(text) ? `Message:\n${text}` : text));
-    return { ok: true };
-  } catch (error: any) {
-    return {
-      error:
-        `Failed to deliver message to subagent "${running.name}" via Rex: ` +
-        `${error?.message ?? String(error)}`,
-    };
-  }
+function manualOnly({ name, cli }: RunningSubagent): SteerResult {
+  const claude = cli === "claude";
+  return {
+    manual: true,
+    error:
+      `Nothing was sent to subagent "${name}": it ${claude ? "runs in Claude Code" : "was started by an older version of this extension"}, ` +
+      `so it can't be verified which conversation its pane shows now, and the message could reach the wrong one. Trying again won't help while it runs. ` +
+      `Instead, ask the user to enter the message in its pane, after checking that the pane still shows this subagent's work. ` +
+      (claude
+        ? `Or wait for its result and give the follow-up to a new subagent; a Claude Code run can't be resumed by name.`
+        : `Or wait for its result: once this run has ended, the same subagent_message call resumes its own session safely.`),
+  };
 }
 
 /** What a sent message's state means, for the model that sent it. */
-function steerText(name: string, { delivery, resumed }: Steered): string {
+function steerText(name: string, { delivery, resumed, earlier }: Steered): string {
+  if (earlier) return lostText(name, earlier);
   if (resumed) {
     return (
       `The current run of "${name}" was resumed with this very message by a call that was cut off, so it was NOT sent again. ` +
       `Its result arrives as a steer message.`
     );
   }
-  if (!delivery) {
-    return (
-      `Typed into the pane of running subagent "${name}", NOT confirmed: it runs without a message inbox (started by an older version, or Claude Code). ` +
-      `If it exits, its result still arrives as a steer message.`
-    );
-  }
-  const again = delivery.repeated ? "You already sent this message; it was NOT sent again. " : "";
-  if (delivery.state === "queued") {
+  const again = delivery?.repeated ? "You already sent this message; it was NOT sent again. " : "";
+  if (delivery?.state === "queued") {
     return (
       `${again}Subagent "${name}" is still starting and has not accepted the message yet. It is saved for this run, which accepts or refuses it once it is up. ` +
       `If it is never read, you are told when the run ends. Do not send it again.`
     );
   }
   return (
-    `${again}Message ${delivery.state === "read" ? "is in the conversation of" : "accepted by"} running subagent "${name}"` +
-    `${delivery.state === "read" ? "." : "; it reads it at its next turn boundary."} This confirms delivery, not that it acted on it. ` +
+    `${again}Message ${delivery?.state === "read" ? "is in the conversation of" : "accepted by"} running subagent "${name}"` +
+    `${delivery?.state === "read" ? "." : "; it reads it at its next turn boundary."} This confirms delivery, not that it acted on it. ` +
     `Its result still arrives as a steer message.`
   );
 }
 
 async function handleSubagentSteer(
   params: { name?: string; message?: string },
-  send: SteerSender = pasteAndSubmit,
   opts: SteerOptions = {},
 ) {
   const message = params.message?.trim();
@@ -1765,12 +1758,20 @@ async function handleSubagentSteer(
   const now = Date.now();
   observeRunningSubagent(running, now);
 
-  const steer = await steerSubagent(running, message, send, opts);
+  const steer = await steerSubagent(running, message, opts);
   const messageId = steer.delivery?.id ? { messageId: steer.delivery.id } : {};
   if ("error" in steer) {
     return {
       content: [{ type: "text" as const, text: steer.error }],
-      details: { error: steer.error, id: running.id, name: running.name, delivery: steer.delivery?.state ?? "failed", ...messageId },
+      details: { error: steer.error, id: running.id, name: running.name, delivery: steer.delivery?.state ?? (steer.manual ? "manual" : "failed"), ...messageId },
+    };
+  }
+
+  if (steer.earlier) {
+    const { id, state } = steer.earlier;
+    return {
+      content: [{ type: "text" as const, text: steerText(running.name, steer) }],
+      details: { id: running.id, name: running.name, status: "steered", delivery: state, earlier: true, messageId: id },
     };
   }
 
@@ -1783,7 +1784,7 @@ async function handleSubagentSteer(
       id: running.id,
       name: running.name,
       status: "steered",
-      delivery: steer.delivery?.state ?? (steer.resumed ? "resumed" : "typed"),
+      delivery: steer.delivery?.state ?? "resumed",
       ...(steer.resumed ? { messageId: running.id } : messageId),
     },
   };
@@ -1818,16 +1819,18 @@ function finishInbox(pi: Pick<ExtensionAPI, "sendMessage">, dir: string, run: Pi
       { triggerTurn: false },
     );
     notedInboxes.set(dir, run);
-  } else if (probe.alive() === false && nothingOwed(dir)) removeInbox(dir);
+  } else if (probe.alive() === false && nothingOwed(dir, all)) removeInbox(dir);
 }
 
 /** Inboxes whose note was just added; they go once it is in the transcript. */
 const notedInboxes = new Map<string, Parameters<typeof finishInbox>[2]>();
 
-/** Every delivery is on record in this session's transcript, so repeating it is recognized without the inbox. */
-function nothingOwed(dir: string): boolean {
+/** Every delivery, certain or not, is on record in this session's transcript, so repeating it is recognized without the inbox. */
+function nothingOwed(dir: string, unread: Unread[]): boolean {
   const resumed = readRun(dir)?.resumedWith !== undefined ? [basename(dir)] : [];
-  return [...resumed, ...listInbox(dir).filter((m) => m.state === "read").map((m) => m.id)].every(messageRecorded);
+  const uncertain = unread.filter((m) => m.state === "uncertain");
+  const read = listInbox(dir).filter((m) => m.state === "read");
+  return [...resumed, ...[...uncertain, ...read].map((m) => m.id)].every(messageRecorded);
 }
 
 /** How long an ended run's messages can still be recognized or reported. */
@@ -1907,9 +1910,10 @@ async function handleSubagentInterrupt(
       await sendKey(running.blockId, "escape");
     },
     deliver: async (message) => {
-      const sent = await steerNow(running, message.trim(), pasteAndSubmit, { signal: opts.signal });
-      delivery = sent.delivery;
-      return sent;
+      const sent = await steerNow(running, message.trim(), { signal: opts.signal });
+      const earlier = "earlier" in sent ? sent.earlier : undefined;
+      delivery = earlier ?? sent.delivery;
+      return earlier ? { error: lostText(running.name, earlier), delivery } : sent;
     },
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     now: () => Date.now(),
@@ -2710,7 +2714,7 @@ function settledReason(name: string, sessionFile: string, watchMarker: boolean, 
 async function runAskUser(
   ctx: ExtensionContext,
   params: { questions: unknown; subagent?: string },
-  opts: { signal?: AbortSignal; reask?: boolean; question?: string; steer?: SteerSender } = {},
+  opts: { signal?: AbortSignal; reask?: boolean; question?: string } = {},
 ): Promise<AskOutcome> {
   if (ctx.mode !== "tui" || !ctx.hasUI) {
     return { kind: "unavailable", reason: `no interactive terminal UI (mode: ${ctx.mode ?? "unknown"})` };
@@ -2818,11 +2822,10 @@ async function runAskUser(
       // Refused if this very question was answered in the pane in the meantime.
       const steer = await handleSubagentSteer(
         { name: subagentName, message: formatAnswerForSubagent(answers) },
-        opts.steer,
         { answer: question, signal: opts.signal },
       );
       details = steer.details;
-      err = details?.error;
+      err = details?.error ?? (details?.earlier ? steer.content[0].text : undefined);
     } catch (e: any) {
       err = e?.message ?? String(e);
     }
@@ -2845,10 +2848,13 @@ function askOutcomeResult(outcome: AskOutcome, subagent?: string) {
       if (!subagent) text = `The user answered:\n${body}`;
       else if (outcome.delivered) {
         const how =
-          outcome.delivery === "typed" ? `was typed into the pane of ${target}, which can't confirm it. `
-            : outcome.delivery === "queued" ? `is saved for ${target}, which has not accepted it yet. `
-              : `was ALREADY DELIVERED to ${target} word for word. `;
+          outcome.delivery === "queued" ? `is saved for ${target}, which has not accepted it yet. `
+            : `was ALREADY DELIVERED to ${target} word for word. `;
         text = `The user answered:\n${body}\n\nThis answer ${how}Do not send it again with subagent_message. Its result arrives as usual when it finishes.`;
+      } else if (outcome.delivery === "manual") {
+        text =
+          `The user answered:\n${body}\n\nThe answer was NOT delivered. ${outcome.deliveryError} ` +
+          `Do not ask the user again: tell them their answer still has to be entered in that pane, and repeat it word for word so they can copy it.`;
       } else if (outcome.delivery === "uncertain") {
         text = `The user answered:\n${body}\n\n${outcome.deliveryError}`;
       } else {
@@ -2896,15 +2902,15 @@ function askOutcomeResult(outcome: AskOutcome, subagent?: string) {
  * abort, reload, restart) while the subagent is still waiting. Runs outside a
  * tool call: the answer is delivered and the parent gets a note, no new turn.
  */
-function reaskInterruptedPickers(pi: ExtensionAPI, steer?: SteerSender): void {
+function reaskInterruptedPickers(pi: ExtensionAPI): void {
   try {
-    reaskInterruptedPickersUnsafe(pi, steer);
+    reaskInterruptedPickersUnsafe(pi);
   } catch {
     // A stale ctx (after shutdown or reload) throws on access: nothing to ask then.
   }
 }
 
-function reaskInterruptedPickersUnsafe(pi: ExtensionAPI, steer?: SteerSender): void {
+function reaskInterruptedPickersUnsafe(pi: ExtensionAPI): void {
   if (!isMainSession() || !persistArtifactDir) return;
   const all = readPendingPickers();
   const stale = all.filter((p) => !openPickers.has(p.id));
@@ -2917,7 +2923,7 @@ function reaskInterruptedPickersUnsafe(pi: ExtensionAPI, steer?: SteerSender): v
     const running = findRunningForAsk(p.subagent, p.sessionFile);
     if (!running || !subagentIsAsking(running)) continue;
     if (p.question && openQuestion(running) !== p.question) continue; // it has moved on
-    void runAskUser(ctx, { questions: p.questions, subagent: p.subagent }, { reask: true, question: p.question, steer })
+    void runAskUser(ctx, { questions: p.questions, subagent: p.subagent }, { reask: true, question: p.question })
       .then((outcome) => {
         if (outcome.kind === "interrupted" || outcome.kind === "unavailable") return;
         const r = askOutcomeResult(outcome, p.subagent);
@@ -4536,7 +4542,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             theme.fg("success", "✓") +
               " " +
               theme.fg("toolTitle", theme.bold(details.name ?? "subagent")) +
-              theme.fg("dim", ` — ${{ queued: "message saved, not accepted yet", typed: "message typed into its pane, not confirmed", resumed: "already resumed with this message", read: "message read" }[details.delivery as string] ?? "message accepted"}`),
+              theme.fg("dim", ` — ${details.earlier ? "not sent again" : { queued: "message saved, not accepted yet", resumed: "already resumed with this message", read: "message read" }[details.delivery as string] ?? "message accepted"}`),
             0,
             0,
           );
@@ -4576,7 +4582,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const runningMatch = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
         if (runningMatch) {
           if (scheduled) throw new Error("Worker already active; refused scheduled resume");
-          return handleSubagentSteer({ name: requestedName, message: params.message }, undefined, { signal: _signal });
+          return handleSubagentSteer({ name: requestedName, message: params.message }, { signal: _signal });
         }
 
         // ── Resume a finished session by name ──
@@ -4618,7 +4624,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           if (resolve(r.sessionFile) === resolve(sessionPath)) {
             if (scheduled) throw new Error("Transcript already active; refused scheduled resume");
             const err = `Subagent "${requestedName}" is still running as "${r.name}". Your message will steer it; resending as a steer.`;
-            return handleSubagentSteer({ name: r.name, message: params.message }, undefined, { signal: _signal });
+            return handleSubagentSteer({ name: r.name, message: params.message }, { signal: _signal });
           }
         }
 
@@ -4634,11 +4640,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // The call that sent this may have been cut off after the last run read it.
         const earlier = scheduled ? undefined : lostOutcome(parentArtifactDir, sessionPath, message.trim());
         if (earlier) {
-          reportedMessages.add(earlier);
-          const text =
-            `You already sent this message to "${requestedName}"; its last run read it and has ended since. It was NOT sent again and nothing was resumed. ` +
-            `Its result was delivered separately. If you do want it repeated, send it once more.`;
-          return { content: [{ type: "text" as const, text }], details: { name: requestedName, status: "steered", delivery: "read", messageId: earlier } };
+          if (!_signal?.aborted) reportedMessages.add(earlier.id);
+          return {
+            content: [{ type: "text" as const, text: lostText(requestedName, earlier) }],
+            details: { name: requestedName, status: "steered", delivery: earlier.state, earlier: true, messageId: earlier.id },
+          };
         }
 
         // Reconstruct the sandbox from the snapshot written at spawn time.

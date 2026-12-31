@@ -4,9 +4,9 @@ import { basename, join } from "node:path";
 import { createSubagentActivityRecorder } from "../pi-extension/subagents/activity.ts";
 
 /**
- * Fields of a running worker that has no inbox and whose process is provably
- * up and reading: the only kind the extension still types messages to. This
- * test process stands in for the launch script.
+ * Fields of a running worker without an inbox whose process is provably up and
+ * reading. It still can't show which conversation is in its pane. This test
+ * process stands in for the launch script.
  */
 export function legacyWorker(id: string, dir = mkdtempSync(join(tmpdir(), "legacy-worker-")), phase: "active" | "waiting" = "waiting") {
   const pidFile = join(dir, `${id}.pid`);

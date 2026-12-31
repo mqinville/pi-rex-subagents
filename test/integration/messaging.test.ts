@@ -125,7 +125,7 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     await lab.load("startup");
     await lab.waitResult("gone");
     const retry = await lab.message("gone", "GONE-1");
-    assert.match(retry.text, /its last run read it and has ended since. It was NOT sent again/);
+    assert.match(retry.text, /an earlier run of it read it and has ended since. It was NOT sent again/);
     await sleep(1000);
     assert.equal(lab.running("gone"), undefined);
     assert.equal((await lab.message("gone", "GONE-1")).details.status, "started", "asked again on purpose");
@@ -141,6 +141,34 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     writeFileSync(file("go-gone2"), "");
     await lab.waitResult("gone", 3);
     assert.equal(new Set(lab.provider.seen("GONE-2").flatMap((r) => r.messages.filter((m) => JSON.stringify(m).includes("GONE-2")).map((m) => JSON.stringify(m)))).size, 1);
+  });
+
+  it("the parent is killed before it learns that a message was read: repeating it while a later run is live sends nothing", async () => {
+    const { release } = await busy("crossed");
+    const { inbox } = lab.running("crossed");
+    await lab.crashDuring("subagent_message", { name: "crossed", message: "CROSSED-1" }, () => listInbox(inbox).some((m) => m.state === "accepted"));
+    release();
+    await lab.until(() => copies("crossed", "CROSSED-1"), "run A to read the message");
+    await sleep(1500);
+    await lab.load("startup");
+    await lab.waitResult("crossed");
+
+    lab.provider.script("CROSSED-NEXT", (_r, turn) => (turn === 0 ? { bash: waitFor("go-crossed2") } : { text: "ok" }));
+    assert.equal((await lab.message("crossed", "CROSSED-NEXT")).details.status, "started");
+    await lab.until(() => lab.activity("crossed")?.toolActive, "run B to work");
+    const now = lab.running("crossed");
+    assert.notEqual(now.inbox, inbox);
+
+    const retry = await lab.message("crossed", "CROSSED-1");
+    const sent = listInbox(now.inbox).length;
+    // Once told, the same text is a new instruction.
+    const again = sent ? undefined : await lab.message("crossed", "CROSSED-1");
+    writeFileSync(file("go-crossed2"), "");
+    await lab.waitResult("crossed", 2);
+    assert.equal(sent, 0, `run B was sent it again: ${retry.text}`);
+    assert.match(retry.text, /earlier run.*NOT sent again/);
+    accepted(again!);
+    assert.equal(copies("crossed", "CROSSED-1"), 2, "once for run A, once on purpose");
   });
 
   it("the launch script looks dead (simulated) but pi lives: messages still reach it", async () => {
@@ -228,7 +256,7 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     const running = lab.mod.__test__.runningSubagents.get(lab.running("asker").id);
     const { id } = JSON.parse(readFileSync(`${running.sessionFile}.asking`, "utf8"));
     accepted(await lab.message("asker", "SQLite"));
-    const late = await lab.mod.__test__.steerSubagent(running, "Redis", undefined, { answer: id });
+    const late = await lab.mod.__test__.steerSubagent(running, "Redis", { answer: id });
     assert.match(late.error, /already answered|finished|ended|over/);
     await lab.waitResult("asker");
     assert.equal(lab.provider.seen("Redis").length, 0);
@@ -309,7 +337,7 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     await lab.until(() => lab.transcript("lead").includes('"delivery":"accepted"') || lab.transcript("lead").includes('"delivery":"read"'), "its acknowledgement");
   });
 
-  it("a worker launched by the previous version is typed to, and nothing is claimed", async () => {
+  it("a worker launched by the previous version is not typed to: its pane may show another conversation", async () => {
     const previous = file("previous");
     mkdirSync(previous);
     execFileSync("/bin/sh", ["-c", `git archive d66583d | tar -x -C "$0"`, previous], { cwd: ROOT });
@@ -320,13 +348,33 @@ describe("messages to running subagents", { skip: !rexAvailable(), timeout: 300_
     assert.equal(lab.running("veteran").inbox, undefined);
     await lab.unload("reload");
     await lab.load("reload", ROOT);
+    const submit = async (text: string) => {
+      type("veteran", text);
+      await sleep(300);
+      execFileSync("rex", ["send-key", "-s", lab.running("veteran").blockId, "-b", lab.running("veteran").blockId, "enter"]);
+    };
+    // The user moves the pane to another conversation, and works there. Its activity file looks as before.
+    await submit("/new");
+    await sleep(2000);
+    await submit("THE-USERS-OWN-CHAT");
+    await lab.until(() => lab.provider.seen("THE-USERS-OWN-CHAT")[0], "the other conversation");
+    await lab.waitPhase("veteran", "waiting");
+    assert.ok(!lab.transcript("veteran").includes("THE-USERS-OWN-CHAT"));
+    await sleep(500);
+
     const r = await lab.message("veteran", "FOR-THE-VETERAN");
-    assert.equal(r.details.delivery, "typed");
-    assert.match(r.text, /NOT confirmed/);
-    await lab.until(() => lab.provider.seen("FOR-THE-VETERAN")[0], "the typed message");
+    await sleep(1500);
+    assert.deepEqual(lab.provider.seen("FOR-THE-VETERAN").map((q) => q.text), [], r.text);
+    assert.match(r.details.error, /Nothing was sent.*which conversation.*in its pane/s);
+    assert.ok(!lab.screen("veteran").includes("FOR-THE-VETERAN"));
     signal("veteran", "SIGKILL");
-    await sleep(1000);
-    assert.match((await lab.message("veteran", "TO-A-DEAD-PANE")).text, /Nothing was sent|resumed/);
+    await lab.waitResult("veteran");
+    // The alternative the refusal names: its own conversation, in a new run with an inbox.
+    assert.equal((await lab.message("veteran", "RESUMED-VETERAN")).details.status, "started");
+    const resumed = await lab.until(() => lab.provider.seen("RESUMED-VETERAN")[0], "the resumed run");
+    assert.match(resumed.text, /IDLE-veteran\./);
+    assert.ok(!resumed.text.includes("THE-USERS-OWN-CHAT"));
+    assert.ok(lab.running("veteran").inbox);
   });
 
   it("workers killed at random moments: what the parent is told always matches the transcript", async (t) => {

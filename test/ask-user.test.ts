@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import { legacyWorker } from "./legacy-worker.ts";
+import { liveWorker } from "./live-worker.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -519,7 +520,9 @@ describe("AskPicker rendering", () => {
 describe("ask_user_question outcomes", () => {
   let dir: string;
   let sessionFile: string;
-  let steered: { blockId: string; text: string }[];
+  let live: Map<string, ReturnType<typeof liveWorker>>;
+  /** What each subagent was given, in order. */
+  const steered = () => [...live].flatMap(([name, w]) => w.texts.map((text) => ({ name, text })));
   let customCalls: { options: any }[];
   let nextAction: ((done: (r: PickerResult) => void, component: any) => void) | null;
   const QUESTIONS = [
@@ -550,31 +553,28 @@ describe("ask_user_question outcomes", () => {
     } as any;
   }
 
-  function addRunning(name = "worker") {
+  function addRunning(name = "worker", file = sessionFile) {
+    const worker = liveWorker(`id-${name}`, dir, file);
+    live.set(name, worker);
     const running = {
       id: `id-${name}`,
       name,
       task: "t",
       blockId: `block:${name}`,
       startTime: Date.now(),
-      sessionFile,
       statusState: {},
       interactive: false,
-      ...legacyWorker(`id-${name}`, dir),
+      ...worker.fields,
     };
     T.runningSubagents.set(running.id, running);
-    writeFileSync(`${sessionFile}.asking`, "{}");
+    writeFileSync(`${file}.asking`, "{}");
     return running;
   }
-
-  const sender = async (blockId: string, text: string) => {
-    steered.push({ blockId, text });
-  };
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "ask-user-test-"));
     sessionFile = join(dir, "child.jsonl");
-    steered = [];
+    live = new Map();
     customCalls = [];
     nextAction = null;
     T.runningSubagents.clear();
@@ -585,6 +585,7 @@ describe("ask_user_question outcomes", () => {
   });
 
   afterEach(() => {
+    for (const w of live.values()) w.stop();
     T.runningSubagents.clear();
     T.failedSubagents.clear();
     T.setPersistArtifactDir(null);
@@ -602,17 +603,17 @@ describe("ask_user_question outcomes", () => {
   it("answered with subagent: delivered word for word through the steering code; parent told not to resend", async () => {
     addRunning();
     nextAction = answer([], "café\nsecond line");
-    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" }, { steer: sender });
+    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" });
     assert.equal(outcome.kind, "answered");
     assert.equal(outcome.delivered, true);
-    assert.equal(steered.length, 1);
-    assert.equal(steered[0].blockId, "block:worker");
-    assert.ok(steered[0].text.includes("Question: Where should the session cache live?"));
-    assert.ok(steered[0].text.includes("café\nsecond line"));
-    assert.match(steered[0].text, /user answered/i);
+    assert.equal(steered().length, 1);
+    assert.equal(steered()[0].name, "worker");
+    assert.ok(steered()[0].text.includes("Question: Where should the session cache live?"));
+    assert.ok(steered()[0].text.includes("café\nsecond line"));
+    assert.match(steered()[0].text, /user answered/i);
     assert.deepEqual(customCalls[0].options.blocked, { kind: "question", message: "Where should the session cache live?" });
     const r = T.askOutcomeResult(outcome, "worker");
-    assert.match(r.content[0].text, /typed into the pane of subagent "worker", which can't confirm it/);
+    assert.match(r.content[0].text, /ALREADY DELIVERED to subagent "worker" word for word/);
     assert.match(r.content[0].text, /Do not send it again/);
     assert.equal(r.terminate, undefined);
     assert.deepEqual(T.readPendingPickers(), [], "no leftover record");
@@ -621,17 +622,37 @@ describe("ask_user_question outcomes", () => {
   it("delivery fails: answer kept and returned, with the reason; not resumed", async () => {
     addRunning();
     nextAction = answer(["SQLite file"]);
-    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" }, {
-      steer: async () => {
-        throw new Error("rex down");
-      },
-    });
+    live.get("worker")!.quit();
+    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" });
     assert.equal(outcome.delivered, false);
-    assert.match(outcome.deliveryError, /rex down/);
+    assert.match(outcome.deliveryError, /finished and is exiting/);
     const r = T.askOutcomeResult(outcome, "worker");
     assert.match(r.content[0].text, /SQLite file/);
     assert.match(r.content[0].text, /NOT delivered/);
     assert.match(r.content[0].text, /not resumed/);
+  });
+
+  it("an older worker or Claude Code: nothing is typed, and the answer comes back to be entered by hand", async (t) => {
+    const rex: string[][] = [];
+    t.after((await import("../pi-extension/subagents/rex.ts")).__setRexRunner(async (args) => {
+      rex.push(args);
+      return { code: 0, stdout: "", stderr: "" };
+    }));
+    for (const cli of [undefined, "claude"]) {
+      const running: any = addRunning();
+      Object.assign(running, legacyWorker("id-worker", dir), { inbox: undefined, cli });
+      nextAction = answer([], "café\nsecond line");
+      const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" });
+      assert.deepEqual([outcome.kind, outcome.delivered, outcome.delivery], ["answered", false, "manual"]);
+      const { text } = T.askOutcomeResult(outcome, "worker").content[0];
+      assert.match(text, /café\n\s*second line/, "the answer is kept");
+      assert.match(text, /NOT delivered.*ask the user to enter the message in its pane.*Do not ask the user again/s);
+      assert.match(text, cli ? /can't be resumed by name/ : /once this run has ended.*resumes its own session/);
+      assert.deepEqual(T.readPendingPickers(), []);
+      live.get("worker")!.stop();
+    }
+    assert.deepEqual(steered(), []);
+    assert.deepEqual(rex, [], "not even a key");
   });
 
   it("subagent finished between the answer and delivery: answer returned, nothing resumed", async () => {
@@ -640,18 +661,18 @@ describe("ask_user_question outcomes", () => {
       T.runningSubagents.delete(running.id);
       answer(["In memory"])(done);
     };
-    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" }, { steer: sender });
+    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" });
     assert.equal(outcome.kind, "answered");
     assert.equal(outcome.delivered, false);
     assert.match(outcome.deliveryError, /finished/);
-    assert.equal(steered.length, 0);
+    assert.equal(steered().length, 0);
   });
 
   it("answered without subagent: choices returned to the agent", async () => {
     nextAction = answer(["SQLite file"]);
-    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS }, { steer: sender });
+    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS });
     assert.equal(outcome.kind, "answered");
-    assert.equal(steered.length, 0);
+    assert.equal(steered().length, 0);
     const r = T.askOutcomeResult(outcome);
     assert.match(r.content[0].text, /The user answered:\nStorage — .*chose "SQLite file"/);
     assert.equal(customCalls.length, 1);
@@ -660,13 +681,13 @@ describe("ask_user_question outcomes", () => {
   it("esc: not an answer; ends the turn; subagent stays parked", async () => {
     addRunning();
     nextAction = (done) => done({ kind: "dismissed" });
-    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" }, { steer: sender });
+    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" });
     const r = T.askOutcomeResult(outcome, "worker");
     assert.equal(r.terminate, true);
     assert.match(r.content[0].text, /do not guess/);
     assert.match(r.content[0].text, /do not ask again/);
     assert.match(r.content[0].text, /still waiting/);
-    assert.equal(steered.length, 0);
+    assert.equal(steered().length, 0);
     assert.ok(existsSync(`${sessionFile}.asking`), "the subagent is still asking");
     assert.deepEqual(T.readPendingPickers(), [], "a dismissal is not re-asked");
   });
@@ -674,17 +695,17 @@ describe("ask_user_question outcomes", () => {
   it("answered in the subagent's pane while open: picker closes, parent told why", async () => {
     addRunning();
     nextAction = () => unlinkSync(`${sessionFile}.asking`);
-    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" }, { steer: sender });
+    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" });
     assert.equal(outcome.kind, "settled");
     assert.match(outcome.reason, /already got an answer/);
-    assert.equal(steered.length, 0);
+    assert.equal(steered().length, 0);
     assert.match(T.askOutcomeResult(outcome, "worker").content[0].text, /No answer needed/);
   });
 
   it("subagent exits or its pane closes while open: picker closes", async () => {
     const running = addRunning();
     nextAction = () => T.runningSubagents.delete(running.id);
-    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" }, { steer: sender });
+    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" });
     assert.equal(outcome.kind, "settled");
     assert.match(outcome.reason, /no longer running/);
   });
@@ -693,10 +714,10 @@ describe("ask_user_question outcomes", () => {
     const running = addRunning();
     running.askedAt = Date.now();
     unlinkSync(`${sessionFile}.asking`);
-    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" }, { steer: sender });
+    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" });
     assert.equal(outcome.kind, "settled");
     assert.equal(customCalls.length, 0);
-    const gone = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "nobody" }, { steer: sender });
+    const gone = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "nobody" });
     assert.equal(gone.kind, "settled");
     assert.equal(customCalls.length, 0);
   });
@@ -705,7 +726,7 @@ describe("ask_user_question outcomes", () => {
     addRunning();
     const abort = new AbortController();
     nextAction = () => abort.abort();
-    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" }, { signal: abort.signal, steer: sender });
+    const outcome = await T.runAskUser(ctx(), { questions: QUESTIONS, subagent: "worker" }, { signal: abort.signal });
     assert.equal(outcome.kind, "interrupted");
     assert.equal(outcome.willReask, true);
     assert.equal(T.readPendingPickers().length, 1, "record kept for the re-ask");
@@ -717,7 +738,7 @@ describe("ask_user_question outcomes", () => {
     const c = ctx();
     T.setLatestCtx(c);
     nextAction = (done) => done({ kind: "closed", reason: "shutdown" });
-    T.reaskInterruptedPickers({ sendMessage: (m: any, o: any) => sent.push({ m, o }) }, sender);
+    T.reaskInterruptedPickers({ sendMessage: (m: any, o: any) => sent.push({ m, o }) });
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(customCalls.length, 2, "asked again once");
     assert.deepEqual(T.readPendingPickers(), []);
@@ -736,16 +757,16 @@ describe("ask_user_question outcomes", () => {
     T.setLatestCtx(ctx());
     nextAction = answer(["In memory"]);
     const pi = { sendMessage: (m: any, o: any) => sent.push({ m, o }) };
-    T.reaskInterruptedPickers(pi, sender);
+    T.reaskInterruptedPickers(pi);
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(customCalls.length, 1);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].m.customType, "ask_user_answer");
     assert.equal(sent[0].o.triggerTurn, false);
     assert.match(sent[0].m.content, /Asked again/);
-    assert.match(sent[0].m.content, /typed into the pane of subagent "worker", which can't confirm it/);
-    assert.equal(steered.length, 1);
-    assert.match(steered[0].text, /Answer: In memory/);
+    assert.match(sent[0].m.content, /ALREADY DELIVERED to subagent "worker"/);
+    assert.equal(steered().length, 1);
+    assert.match(steered()[0].text, /Answer: In memory/);
     assert.deepEqual(T.readPendingPickers(), []);
   });
 
@@ -779,11 +800,8 @@ describe("ask_user_question outcomes", () => {
   });
 
   it("two questions at once: pickers open one after the other, each answer to its own subagent", async () => {
-    const a = addRunning("alpha");
-    const otherFile = join(dir, "beta.jsonl");
-    const b = { ...a, id: "id-beta", name: "beta", blockId: "block:beta", sessionFile: otherFile, ...legacyWorker("id-beta", dir) };
-    T.runningSubagents.set(b.id, b);
-    writeFileSync(`${otherFile}.asking`, "{}");
+    addRunning("alpha");
+    addRunning("beta", join(dir, "beta.jsonl"));
     const pending: Array<(r: PickerResult) => void> = [];
     const c = {
       mode: "tui",
@@ -798,8 +816,8 @@ describe("ask_user_question outcomes", () => {
         },
       },
     } as any;
-    const first = T.runAskUser(c, { questions: QUESTIONS, subagent: "alpha" }, { steer: sender });
-    const second = T.runAskUser(c, { questions: QUESTIONS, subagent: "beta" }, { steer: sender });
+    const first = T.runAskUser(c, { questions: QUESTIONS, subagent: "alpha" });
+    const second = T.runAskUser(c, { questions: QUESTIONS, subagent: "beta" });
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(customCalls.length, 1, "second picker waits");
     answer(["SQLite file"])(pending[0]);
@@ -808,9 +826,9 @@ describe("ask_user_question outcomes", () => {
     assert.equal(customCalls.length, 2);
     answer(["In memory"])(pending[1]);
     await second;
-    assert.deepEqual(steered.map((s) => [s.blockId, /Answer: (.*)/.exec(s.text)?.[1]]), [
-      ["block:alpha", "SQLite file"],
-      ["block:beta", "In memory"],
+    assert.deepEqual(steered().map((s) => [s.name, /Answer: (.*)/.exec(s.text)?.[1]]), [
+      ["alpha", "SQLite file"],
+      ["beta", "In memory"],
     ]);
   });
 
