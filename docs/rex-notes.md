@@ -148,6 +148,22 @@ SSH_AUTH_SOCK TERM_PROGRAM(_VERSION) TERM TMPDIR USER XPC_*
 - Nothing from the parent pi process is inherited (no `PI_*`).
 - `OSC7577_TOKEN` is set, and `env: {OSC7577_TOKEN: null}` does not clear it (see above).
 
+## 10. A split that disappears during `session.new_split`
+
+Closing one of two panes removes the split that held them. A `new_split` anchored on it then fails:
+
+```
+Error: stream response "control-3" failed: split split:… not found (status=404 code=not_found)   # exit status 3
+```
+
+The same error comes back when the close lands *while* the call runs. In 300 races on Rex 1.0.1, 165 failed
+this way, and for 164 of them the event stream showed a `block_created` (then `block_closed`) for the new block.
+The new block's program (`touch`) never got to run, but Rex doesn't promise that. **So "split not found" doesn't
+prove that nothing was started, and the extension never retries it.** Instead, `closeSubagentBlock` takes the
+layout lock, so the extension's own closes can't land between a spawn's `session.view` and its `new_split`.
+A pane the user closes in that moment (tens of milliseconds) still fails the launch, which is reported once.
+`block.close` returns after the view has changed.
+
 ## Program status (OSC 7501) child record
 
 From a block: `ESC]7501;state=blocked:kind=question:id=ask:msg=<base64>ESC\` →

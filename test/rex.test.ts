@@ -31,6 +31,7 @@ import {
   spawnSubagentBlock,
   closeSubagentBlock,
   waitForBlock,
+  withLayoutLock,
   type GroupContext,
   type LayoutNode,
 } from "../pi-extension/subagents/rex.ts";
@@ -323,6 +324,61 @@ describe("rex.ts spawning (FakeRex)", () => {
     assert.equal(fake.floatingLayers().length, 0, "empty layer goes away");
     await spawnSubagentBlock(ctx, spec("b"), { name: "b" });
     assert.equal(fake.calls.filter((c) => c.method === "session.new_layer").length, 2);
+  });
+
+  /** Run `during` once, after the next spawn has read the layout and before it acts on it. */
+  function afterNextView(during: () => void): void {
+    let armed = true;
+    __setRexRunner(async (args) => {
+      const result = await fake.runner(args);
+      if (armed && args[4] === "session.view") {
+        armed = false;
+        during();
+        await new Promise((r) => setTimeout(r, 150)); // longer than an unserialized close needs
+      }
+      return result;
+    });
+  }
+  const layoutCalls = () => fake.calls.map((c) => c.method).filter((m) => /new_|close/.test(m));
+
+  it("a pane closing during a spawn waits, so the spawn's split anchor stays valid (#6)", async () => {
+    const ctx = makeCtx(stateDir);
+    const a = await spawnSubagentBlock(ctx, spec("a"), { name: "a" });
+    const b = await spawnSubagentBlock(ctx, spec("b"), { name: "b" });
+    fake.calls = [];
+    let closing: Promise<void> | undefined;
+    afterNextView(() => (closing = closeSubagentBlock(ctx, b.blockId)));
+    const resumed = await spawnSubagentBlock(ctx, spec("a-resumed"), { name: "a-resumed" });
+    await closing;
+    assert.deepEqual(layoutCalls(), ["session.new_split", "block.close"]);
+    assert.deepEqual(fake.leaves(fake.floatingLayers()[0].layout), [a.blockId, resumed.blockId]);
+  });
+
+  it("never retries a launch whose split the user closed (#6)", async () => {
+    const ctx = makeCtx(stateDir);
+    const a = await spawnSubagentBlock(ctx, spec("a"), { name: "a" });
+    const b = await spawnSubagentBlock(ctx, spec("b"), { name: "b" });
+    fake.calls = [];
+    afterNextView(() => (fake as any).api("block.close", { block_id: b.blockId }));
+    await assert.rejects(spawnSubagentBlock(ctx, spec("c"), { name: "c" }), /new_split failed: .*not found/);
+    assert.deepEqual(layoutCalls(), ["block.close", "session.new_split"], "sent once");
+    assert.ok(!listOwnedBlocks(stateDir).some((r) => r.name === "c"));
+    // The layout lock is free again and the next, explicit launch works.
+    const next = await spawnSubagentBlock(ctx, spec("c"), { name: "c" });
+    assert.deepEqual(fake.leaves(fake.floatingLayers()[0].layout), [a.blockId, next.blockId]);
+  });
+
+  it("closes a pane once even when the layout lock stays held", async () => {
+    const ctx = makeCtx(stateDir);
+    const a = await spawnSubagentBlock(ctx, spec("a"), { name: "a" });
+    let release!: () => void;
+    const held = withLayoutLock(ctx, () => new Promise<void>((r) => (release = r)));
+    await closeSubagentBlock(ctx, a.blockId);
+    assert.ok(fake.closed.has(a.blockId));
+    release();
+    await held;
+    await withLayoutLock(ctx, async () => {}); // the queued close has had its turn
+    assert.equal(fake.calls.filter((c) => c.method === "block.close").length, 1);
   });
 
   it("a nested spawn splits into the layer its parent subagent is in", async () => {
