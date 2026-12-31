@@ -36,7 +36,8 @@ function fixture(t: TestContext) {
   const hooks = { disabled: (): string | undefined => undefined, allows: () => true, refresh() {},
     warn: (s: string) => warnings.push(s), failed: (s: string) => warnings.push(s) };
   const scheduler = new Scheduler(board, dir, workers, hooks);
-  function add(depends: string[] = [], files: string[] = []) {
+  let jobs = 0;
+  function add(depends: string[] = [], files = [`job${++jobs}`]) {
     const id = board.create({ title: "job", checks: ["test"], depends, files });
     const ticket: Ticket = { id, owner: id, agent: "worker", profile: "same", resume: false, replaceMissing: false };
     board.enqueue(ticket);
@@ -96,6 +97,19 @@ test("verification, reopening and overlap are re-evaluated, not cached as ready"
   board.verify(a, finish(a), "fixed");
   await scheduler.wake();
   assert.deepEqual(launches, [a, c, a, b]);
+});
+
+test("shared tasks without files run one at a time, in queue order", async t => {
+  const { scheduler, add, finish, launches } = fixture(t);
+  const [a, b, c, d] = [add([], []), add([], []), add(), add()];
+  await scheduler.wake();
+  assert.deepEqual(launches, [a]);
+  finish(a);
+  await scheduler.wake();
+  assert.deepEqual(launches, [a, b]);
+  finish(b);
+  await scheduler.wake();
+  assert.deepEqual(launches, [a, b, c, d]);
 });
 
 test("a parked worker holds its slot; a launch rejection frees the next slot", async t => {
@@ -251,7 +265,7 @@ test("permission checks run at dispatch; raw worker calls share the gate only wh
     return { result: { details: { id: assignment.runId } } };
   };
   const execute = (p: object) => tool.execute("call", p, undefined, undefined, ctx);
-  await execute({ action: "create", title: "work", checks: ["check"] });
+  await execute({ action: "create", title: "work", checks: ["check"], files: ["work"] });
   const params = { action: "assign", id: "T1", agent: "worker", owner: "new" };
   await execute(params);
   permission = "deny";
@@ -287,7 +301,7 @@ test("permission checks run at dispatch; raw worker calls share the gate only wh
   // Abort the parent tool before session_shutdown, while the permission
   // extension is still waiting for its own shutdown handler.
   live.clear();
-  await execute({ action: "create", title: "second", checks: ["check"] });
+  await execute({ action: "create", title: "second", checks: ["check"], files: ["second"] });
   const abort = new AbortController();
   const entered = Promise.withResolvers<void>();
   const dialog = Promise.withResolvers<void>();

@@ -55,6 +55,7 @@ interface Task {
   id: string;
   title: string;
   checks: string[];
+  /** Empty when none were declared: a shared checkout then treats the task as writing anywhere. */
   files: string[];
   depends: string[];
   /** Oldest first. The last one decides the task's status. */
@@ -349,6 +350,10 @@ function blockerOf(state: BoardState, task: Task, launch?: Partial<Ticket>): str
     if (other === task || active?.status !== "running") continue;
     if (active.owner === owner) return `${owner} is still running ${other.id}`;
     if (active.isolated || launch?.isolated) continue;
+    // Without declared files a task may write anywhere, so it has the checkout
+    // to itself. Derived here, so boards saved before this rule follow it too.
+    const unscoped = [task, other].find((t) => t.files.length === 0);
+    if (unscoped) return `${task.id} can't share the checkout with running ${other.id}: ${unscoped.id} declares no files, so it may write anywhere`;
     const shared = task.files.filter((f) => other.files.some((o) => overlaps(f, o)));
     if (shared.length > 0) return `${task.id} overlaps files of running ${other.id}: ${shared.join(", ")}`;
   }
@@ -555,7 +560,7 @@ export class Board {
     });
   }
 
-  /** Why a task can't start right now: open dependencies, overlapping files or, when queued, a busy owner. */
+  /** Why a task can't start right now: open dependencies, overlapping or undeclared files or, when queued, a busy owner. */
   blocked(id: string, ticket = ticketFor(this.state, id)): string | undefined {
     return blockerOf(this.state, find(this.state, id), ticket);
   }
@@ -876,7 +881,7 @@ export class Board {
         `${task.id} [${statusOf(this.state, task)}] ${task.title}`,
         queued && `Queue: ${queued}`,
         task.depends.length > 0 && `Depends on: ${task.depends.join(", ")}`,
-        task.files.length > 0 && `Files: ${task.files.join(", ")}`,
+        `Files: ${task.files.join(", ") || "none declared (whole project when shared)"}`,
         `Checks:\n${bullets(task.checks)}`,
       ]
         .filter(Boolean)

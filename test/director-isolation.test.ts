@@ -15,8 +15,8 @@ function fixture(t: TestContext) {
   const parent = join(root, "project");
   mkdirSync(parent);
   const board = new Board(root, parent);
-  const add = (isolated: boolean, depends: string[] = []) => {
-    const id = board.create({ title: "feature", checks: ["works"], files: ["same"], depends });
+  const add = (isolated: boolean, depends: string[] = [], files = ["same"]) => {
+    const id = board.create({ title: "feature", checks: ["works"], files, depends });
     const ticket: Ticket = { id, owner: `owner${id}`, agent: "worker", profile: "ok", resume: false, replaceMissing: false, isolated };
     board.enqueue(ticket);
     return ticket;
@@ -55,6 +55,16 @@ test("overlap applies only within shared checkouts, also after restoring queued 
   restored.finish("one", "completed", "done");
   assert.equal(restored.blocked(b.id), undefined);
   assert.throws(() => board.take(d.id, "stale"), /another pi/);
+});
+
+test("undeclared files block only shared checkouts", t => {
+  const { board, add } = fixture(t);
+  const shared = add(false, [], []), other = add(false), c = add(true, [], []), d = add(true, [], []);
+  board.take(c.id, "one");
+  board.take(shared.id, "two");
+  assert.match(board.blocked(other.id)!, /declares no files/);
+  assert.equal(board.blocked(d.id), undefined);
+  board.take(d.id, "three");
 });
 
 test("capacity and cancellation allocate nothing, creation and launch failures consume one ticket each without fallback", async t => {

@@ -140,8 +140,8 @@ describe("board queue", () => {
   });
 
   it("locks queued tasks and the brief until the ticket is gone", () => {
-    add("A");
-    add("B");
+    add("A", { files: ["a"] });
+    add("B", { files: ["b"] });
     board.setBrief("old");
     board.enqueue(ticket("T1"));
     refused(() => board.start("T1", "wT1", "worker", "r1"), /T1 is queued/);
@@ -277,7 +277,7 @@ describe("saved queue and policy", () => {
   });
 
   it("fails closed on corrupt entries and leaves the file alone", () => {
-    for (const title of ["queued", "in review", "running", "verified"]) add(title);
+    for (const title of ["queued", "in review", "running", "verified"]) add(title, { files: [title] });
     complete("T2", "r2");
     board.start("T3", "wT3", "worker", "r3");
     complete("T4", "r4");

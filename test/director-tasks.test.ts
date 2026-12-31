@@ -218,7 +218,7 @@ describe("task board", () => {
         board.reopen(id, "wrong");
       },
     ].entries()) {
-      const id = add(`task ${i}`);
+      const id = add(`task ${i}`, { files: [`${i}.ts`] });
       board.start(id, `old${i}`, "worker", `r${id}`);
       assert.throws(() => board.start(id, "New", "worker", "n", "gone", true), /already running/);
       prepare(id);
@@ -284,6 +284,40 @@ describe("task board", () => {
     board.start(route, "Cid", "worker", "r3");
     assert.throws(() => add("abs", { files: ["/etc/x"] }), /inside the project/);
     assert.throws(() => add("up", { files: ["src/../../x"] }), /inside the project/);
+  });
+
+  it("runs a task without declared files alone in the shared checkout", () => {
+    add("omitted");
+    add("empty", { files: [] });
+    add("scoped", { files: ["src/a.ts"] });
+    board.start("T1", "Ann", "worker", "r1");
+    assert.throws(() => board.start("T2", "Bob", "worker", "r2"), /T2 can't share the checkout with running T1/);
+    assert.throws(() => board.start("T3", "Bob", "worker", "r2"), /running T1: T1 declares no files/);
+    board.finish("r1", "completed", "", report("T1"));
+    board.start("T3", "Bob", "worker", "r2");
+    assert.throws(() => board.start("T2", "Cid", "worker", "r3"), /running T3: T2 declares no files/);
+    board.update("T2", { files: ["src/b.ts"] });
+    board.start("T2", "Cid", "worker", "r3");
+    assert.match(board.show("T1"), /Files: none declared \(whole project/);
+  });
+
+  it("applies that to saved boards, also when two such tasks already run", () => {
+    add("A", { files: ["a"] });
+    add("B", { files: ["b"] });
+    add("C", { files: ["c"] });
+    board.start("T1", "Ann", "worker", "r1");
+    board.start("T2", "Bob", "worker", "r2");
+    // As an older version could have left it.
+    const old = JSON.parse(readFileSync(file(), "utf8"));
+    for (const task of old.tasks) task.files = [];
+    writeFileSync(file(), JSON.stringify(old, null, 2));
+    board = new Board(dir);
+    assert.deepEqual(board.running(), ["r1", "r2"]);
+    assert.match(board.blocked("T3")!, /running T1/);
+    board.finish("r1", "completed", "", report("T1"));
+    assert.match(board.blocked("T3")!, /running T2/);
+    board.finish("r2", "completed", "", report("T2"));
+    board.start("T3", "Cid", "worker", "r3");
   });
 
   it("rejects empty titles and checks", () => {
