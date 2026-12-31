@@ -20,6 +20,11 @@ export interface Receipt extends Assignment {
   sessionFile?: string;
   exitCode: number;
   elapsed: number;
+  /**
+   * When a reviewer's verdict came in (ms), while it isn't on the board yet. The
+   * record is kept until it is, even after the message was delivered.
+   */
+  unapplied?: number;
 }
 
 function isMissing(error: unknown): boolean {
@@ -39,6 +44,7 @@ function invalidField(value: unknown): string | undefined {
   for (const key of ["exitCode", "elapsed"]) {
     if (!Number.isFinite(r[key])) return key;
   }
+  if (r.unapplied !== undefined && !Number.isFinite(r.unapplied)) return "unapplied";
 }
 
 // Journal before removing the running record. sendMessage can queue a steer;
@@ -54,12 +60,40 @@ export class Inbox {
 
   save(receipt: Receipt) { writeJsonAtomic(this.file(receipt.runId), receipt); }
 
+  /** The verdict is on the board, or was judged not to count. */
+  applied(receipt: Receipt) {
+    const { unapplied: _, ...rest } = receipt;
+    this.save(rest);
+  }
+
+  /** Verdicts still to be put on the board, delivered or not, oldest first, and the records that could hide one. */
+  unapplied(): { receipts: Receipt[]; problems: string[] } {
+    const problems: string[] = [];
+    const receipts = this.records((message) => problems.push(message)).filter((r) => r.unapplied !== undefined);
+    return { receipts: receipts.sort((a, b) => a.unapplied! - b.unapplied!), problems };
+  }
+
   /**
-   * Undelivered receipts; delivered ones are removed. A record that can't be
-   * read, validated or removed is left in place and passed to `warn`, without
-   * holding back the others. Never throws.
+   * Undelivered receipts; delivered ones are removed unless `unapplied`. A
+   * record that can't be read, validated or removed is left in place and passed
+   * to `warn`, without holding back the others. Never throws.
    */
   pending(delivered: Set<string>, warn?: (message: string) => void): Receipt[] {
+    return this.records(warn).filter((result) => {
+      if (!delivered.has(result.runId)) return true;
+      if (result.unapplied !== undefined) return false;
+      const path = this.file(result.runId);
+      try { unlinkSync(path); }
+      catch (error) {
+        if (!isMissing(error)) {
+          try { warn?.(`Cannot remove delivered director result: ${path}: ${(error as Error).message}`); } catch {}
+        }
+      }
+      return false;
+    });
+  }
+
+  private records(warn?: (message: string) => void): Receipt[] {
     const report = (problem: string, path: string, error?: unknown) => {
       const cause = error instanceof Error ? `: ${error.message}` : "";
       try { warn?.(`${problem}: ${path}${cause}`); } catch {}
@@ -102,16 +136,7 @@ export class Inbox {
         report(`Invalid director result (${field ?? "runId"})`, path);
         continue;
       }
-      const result = value as Receipt;
-
-      if (!delivered.has(result.runId)) {
-        results.push(result);
-        continue;
-      }
-      try { unlinkSync(path); }
-      catch (error) {
-        if (!isMissing(error)) report("Cannot remove delivered director result", path, error);
-      }
+      results.push(value as Receipt);
     }
     return results;
   }

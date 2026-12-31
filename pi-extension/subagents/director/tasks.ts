@@ -176,9 +176,15 @@ function isTask(v: unknown, index: number): boolean {
     isStrings(v.depends) &&
     Array.isArray(v.attempts) &&
     v.attempts.every(isAttempt) && v.attempts.every((a: Attempt) => !a.workspace || a.workspace.task === v.id) &&
-    // What counts as strictly verified must still be backed by its own evidence.
-    v.attempts.every((a: Attempt) => a.status !== "verified" || !a.strict ||
-      strictProblems(a.strict.policy, subject(a), v.checks as string[], a.strict).length === 0)
+    v.attempts.every((a: Attempt, i, all: Attempt[]) => {
+      if (!a.strict && !a.snapshot && !a.reviews) return true;
+      const done = all.slice(0, i + 1);
+      if (a.report && a.report.taskId !== v.id) return false;
+      if (a.reviews?.some((r) => done.some((b) => b.owner === r.by || b.runId === r.run))) return false;
+      // What counts as strictly verified must still be backed by its own evidence.
+      return a.status !== "verified" || !a.strict ||
+        strictProblems(a.strict.policy, subject(v.id as string, done, a), v.checks as string[], a.strict).length === 0;
+    })
   );
 }
 
@@ -307,9 +313,9 @@ function available(task: Task) {
   const a = latest(task);
   return a?.status === "verified" && (!a.isolated || !!a.integrated);
 }
-/** The parts of an attempt a strict verification looks at. */
-const subject = (a: Attempt): Subject =>
-  ({ report: a.report, reportIssue: a.reportIssue, reviews: a.reviews, revision: a.isolated ? a.reviewed : a.snapshot });
+/** The parts of an attempt a strict verification looks at. `attempts` are the task's, up to and including `a`. */
+const subject = (taskId: string, attempts: Attempt[], a: Attempt): Subject =>
+  ({ taskId, workers: attempts.map((b) => b.owner), report: a.report, reportIssue: a.reportIssue, reviews: a.reviews, revision: a.isolated ? a.reviewed : a.snapshot });
 const bullets = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
 
 /**
@@ -846,7 +852,7 @@ export class Board {
       const policy = state.policy?.verification;
       if (policy) {
         const given: Evidence = { revision: strict?.revision?.trim() ?? "", observations: strict?.observations ?? [] };
-        const problems = strictProblems(policy, subject(attempt), task.checks, given);
+        const problems = strictProblems(policy, subject(id, task.attempts, attempt), task.checks, given);
         if (!attempt.isolated && attempt.snapshot && fingerprint(quietCheckout(state, task)) !== attempt.snapshot) {
           problems.push("the shared checkout changed since it was reviewed: use review and check again");
         }
@@ -878,23 +884,31 @@ export class Board {
     });
   }
 
+  /** Shared runs that a strict policy would still have to judge. */
+  unverifiedShared(): { id: string; owner: string; runId: string }[] {
+    return this.state.tasks.flatMap((t) => {
+      const a = latest(t);
+      return a && !a.isolated && (a.status === "running" || a.status === "awaiting review") ? [{ id: t.id, owner: a.owner, runId: a.runId }] : [];
+    });
+  }
+
   /** The finished run and revision that strict evidence is about. */
-  private strictCase(id: string): { policy: Verification; attempt: Attempt; found: Case } {
+  private strictCase(id: string): { policy: Verification; about: Subject; found: Case } {
     const task = find(this.state, id);
     const attempt = latest(task);
     const policy = this.state.policy?.verification;
     if (!policy) throw new Error("Strict verification is off; only the user can switch it on");
     if (attempt?.status !== "awaiting review") throw new Error(`${id} is ${statusOf(this.state, task)}, not awaiting review`);
-    const { revision } = subject(attempt);
+    const { revision } = subject(id, task.attempts, attempt);
     if (!revision) throw new Error(`${id} has no reviewed revision: use review on ${attempt.isolated ? "its clean, committed workspace" : "it"} first`);
     const path = attempt.workspace?.path ?? this.state.workspace ?? "the project";
-    return { policy, attempt, found: { id, title: task.title, checks: task.checks, runId: attempt.runId, revision, path } };
+    return { policy, about: subject(id, task.attempts, attempt), found: { id, title: task.title, checks: task.checks, runId: attempt.runId, revision, path } };
   }
 
   /** What `verify` still needs under the strict policy. */
   checklist(id: string): string {
-    const { policy, attempt, found } = this.strictCase(id);
-    return checklist(policy, found, subject(attempt));
+    const { policy, about, found } = this.strictCase(id);
+    return checklist(policy, found, about);
   }
 
   /** The prompt for an independent reviewer of the reviewed revision. */
@@ -926,7 +940,7 @@ export class Board {
     if (status !== "completed") return refuse(`the reviewer's run ended as ${status}`);
     if (attempt.runId !== review.runId) return refuse(`it is about run ${review.runId}, but the latest run of ${task.id} is ${attempt.runId}`);
     if (attempt.status !== "awaiting review") return refuse(`${task.id} is ${attempt.status}, not awaiting review. If it found a problem, act on it`);
-    if (review.revision !== subject(attempt).revision) return refuse(`it is about another revision of ${task.id} than the one reviewed last`);
+    if (review.revision !== subject(task.id, task.attempts, attempt).revision) return refuse(`it is about another revision of ${task.id} than the one reviewed last`);
     if (task.attempts.some((a) => a.owner === by)) return refuse(`${by} worked on ${task.id}, so the review is not independent`);
     const entry: Review = { run, by, revision: review.revision, checks: review.checks, blockers: review.blockers };
     this.change((state) => {

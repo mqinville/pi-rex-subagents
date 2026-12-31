@@ -1,8 +1,9 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { registerDirector } from "../pi-extension/subagents/director/index.ts";
 import { Board } from "../pi-extension/subagents/director/tasks.ts";
 import { Scheduler } from "../pi-extension/subagents/director/scheduler.ts";
 import { fingerprint, type Evidence, type Verification } from "../pi-extension/subagents/director/strict.ts";
@@ -338,4 +339,222 @@ test("the reviewer's example can be read back and does not pass as it is", () =>
   const read = readReview(text.slice(0, text.lastIndexOf("```") + 3));
   assert.ok(typeof read === "object");
   assert.deepEqual(read.checks.map((c) => [c.check, c.result]), CHECKS.map((c) => [c, "fail"]));
+});
+
+test("reload and verify reject self-reviews, also by an earlier worker, and a report for another task", t => {
+  const w = fixture(t, "review");
+  const id = w.finished();
+  w.board.start(id, "second", "worker", "again", "redo", true);
+  w.board.finish("again", "completed", "done", report(id));
+  const revision = w.revision(id);
+  assert.match(w.board.recordReview("x", "workerT1", "completed", reviewed(id, "again", revision))!, /not independent/);
+  w.board.recordReview("r", "Rita", "completed", reviewed(id, "again", revision));
+  const edits: [string, (a: any) => void][] = [
+    ["current worker", (a) => (a.reviews[0].by = "second")],
+    ["earlier worker", (a) => (a.reviews[0].by = "workerT1")],
+    ["the run itself", (a) => (a.reviews[0].run = "again")],
+    ["an earlier run", (a) => (a.reviews[0].run = "runT1")],
+    ["report", (a) => (a.report.taskId = "T2")],
+  ];
+  const rejected = () => {
+    const good = readFileSync(w.file, "utf8");
+    for (const [what, edit] of edits) {
+      const board = JSON.parse(good);
+      edit(board.tasks[0].attempts[1]);
+      writeFileSync(w.file, JSON.stringify(board, null, 2));
+      assert.throws(() => w.reload(), /corrupt/, what);
+    }
+    writeFileSync(w.file, good);
+    w.reload();
+  };
+  rejected();
+  w.board.verify(id, "again", "checked", false, seen(revision));
+  rejected();
+});
+
+// ── Through the director ────────────────────────────────────────────────────
+
+/** The director on a fake pi. Workers are only what `registry` says; `sent` is the transcript. */
+function directing(t: TestContext) {
+  const w = fixture(t);
+  const registry = new Map<string, { runId: string; cwd?: string | null; agent: string; resumable: boolean }>();
+  const sent: any[] = [];
+  const notes: string[] = [];
+  const open = () => {
+    let tool: any, command: any;
+    const starts: Function[] = [];
+    let active = ["subagent"];
+    const ctx: any = {
+      cwd: w.project, hasUI: true, isIdle: () => true, hasPendingMessages: () => false,
+      ui: { notify: (m: string) => void notes.push(m), setStatus() {} },
+      executeTool: async () => ({ isError: true, result: { content: [{ type: "text", text: "no launches here" }] } }),
+      sessionManager: {
+        getSessionId: () => "parent",
+        getBranch: () => [{ type: "custom", customType: "heswiredin-mode", data: { active: true, sessionId: "parent", tools: ["subagent"] } }],
+        getEntries: () => sent.map((m) => ({ type: "custom_message", ...m })),
+      },
+    };
+    const director = registerDirector({
+      on: (name: string, fn: Function) => { if (name === "session_start") starts.push(fn); },
+      registerTool: (d: any) => (tool = d), registerCommand: (_: string, d: any) => (command = d), appendEntry() {},
+      getActiveTools: () => active, setActiveTools: (names: string[]) => (active = names),
+      getAllTools: () => ["subagent", "director_task"].map((name) => ({ name })), sendMessage: (m: any) => void sent.push(m),
+    } as any, {
+      directory: () => w.root, available: () => true, busy: () => false, live: () => [], occupied: () => 0,
+      lookup: (_, name) => registry.get(name),
+      profile: (ticket) => {
+        if (ticket.agent === "claude" && ticket.isolated) throw new Error(`Isolated workspaces are not supported for Claude Code agents: ${ticket.agent}`);
+        return "same";
+      },
+    });
+    for (const fn of starts) fn({ reason: "resume" }, ctx);
+    director.recover(ctx, [], false);
+    return {
+      director,
+      cmd: async (args: string) => (await command.handler(args, ctx), notes.at(-1)!),
+      call: async (args: object) => (await tool.execute("call", args, undefined, undefined, ctx)).content[0].text as string,
+    };
+  };
+  /** A finished shared run, set up while no director has the board open. */
+  const finished = (cwd: string | null = w.project) => {
+    const id = w.reload() && w.finished();
+    registry.set(`worker${id}`, { runId: `run${id}`, cwd, agent: "worker", resumable: true });
+    return id;
+  };
+  const review = (runId: string, name: string, summary: string) => ({ runId, name, summary, status: "completed", exitCode: 0, elapsed: 1 });
+  return { ...w, registry, sent, notes, open, finished, review, records: join(w.root, "director-results") };
+}
+
+const revisionIn = (text: string) => text.match(/^revision: (\S+)$/m)![1];
+
+test("an objection the board couldn't take blocks verification until it is recorded, also after its message and a restart", async t => {
+  const w = directing(t);
+  const id = w.finished();
+  let d = w.open();
+  await d.cmd("strict review");
+  const revision = revisionIn(await d.call({ action: "review", id }));
+  const verify = { action: "verify", id, runId: `run${id}`, text: "ok", ...seen(revision) };
+  const deliver = (runId: string, name: string, summary: string) => {
+    const receipt = w.review(runId, name, summary);
+    d.director.settle(receipt);
+    d.director.notify(receipt, false);
+  };
+  deliver("pass", "Sam", reviewed(id, `run${id}`, revision));
+  assert.match(w.sent.at(-1).content, /passes/);
+
+  const lock = `${w.file}.lock`;
+  writeFileSync(lock, "");
+  deliver("objection", "Rita", reviewed(id, `run${id}`, revision, { blockers: ["loses data"] }));
+  assert.match(w.sent.at(-1).content, /not on the board yet, but it is kept[^]*locked/);
+  await assert.rejects(d.call(verify), /verification is blocked[^]*locked/);
+
+  d = w.open(); // the message is in the transcript, so only the record is left
+  assert.match(w.notes.at(-1)!, /verification is blocked/);
+  assert.equal(w.sent.length, 2, "it is not announced again");
+  await assert.rejects(d.call(verify), /verification is blocked/);
+  assert.equal(new Board(w.root).attempt(id)?.status, "awaiting review");
+
+  rmSync(lock);
+  await assert.rejects(d.call(verify), /review by Rita does not pass: blocker: loses data/);
+  d = w.open();
+  assert.deepEqual(new Board(w.root).attempt(id)?.reviews?.map((r) => r.run), ["pass", "objection"]);
+  assert.deepEqual(readdirSync(w.records), [], "nothing is kept once it is recorded and delivered");
+});
+
+test("late verdicts are recorded in the order they came, and not lost while the policy is off", async t => {
+  const w = directing(t);
+  const id = w.finished();
+  let d = w.open();
+  await d.cmd("strict review");
+  const revision = revisionIn(await d.call({ action: "review", id }));
+  const verify = { action: "verify", id, runId: `run${id}`, text: "ok", ...seen(revision) };
+  writeFileSync(`${w.file}.lock`, "");
+  // Named so that the directory lists the newer one first.
+  d.director.settle(w.review("z", "Rita", reviewed(id, `run${id}`, revision)));
+  await new Promise((r) => setTimeout(r, 5));
+  d.director.settle(w.review("a", "Rita", reviewed(id, `run${id}`, revision, { blockers: ["loses data"] })));
+  rmSync(`${w.file}.lock`);
+  await d.cmd("strict off");
+  d = w.open();
+  assert.equal(new Board(w.root).attempt(id)?.reviews, undefined);
+  await d.cmd("strict on");
+  await assert.rejects(d.call(verify), /Rita does not pass: blocker: loses data/);
+  assert.deepEqual(new Board(w.root).attempt(id)?.reviews?.map((r) => r.run), ["z", "a"]);
+});
+
+test("a verdict that can't be saved, or an unreadable result, blocks as well", async t => {
+  const w = directing(t);
+  const id = w.finished();
+  const d = w.open();
+  await d.cmd("strict on");
+  const revision = revisionIn(await d.call({ action: "review", id }));
+  const verify = { action: "verify", id, runId: `run${id}`, text: "ok", ...seen(revision) };
+  writeFileSync(w.records, "in the way");
+  const objection = w.review("objection", "Rita", reviewed(id, `run${id}`, revision, { blockers: ["loses data"] }));
+  assert.throws(() => d.director.settle(objection));
+  await assert.rejects(d.call(verify), /verification is blocked/);
+  rmSync(w.records);
+  mkdirSync(w.records);
+  writeFileSync(join(w.records, "torn.json"), "{");
+  await assert.rejects(d.call(verify), /blocked[^]*torn\.json/);
+  rmSync(join(w.records, "torn.json"));
+  await assert.rejects(d.call(verify), /Rita does not pass: blocker: loses data/);
+});
+
+test("a shared run counts only if its real directory is in the parent's own checkout", async t => {
+  const w = directing(t);
+  const nested = join(w.project, "ignored");
+  const outside = join(w.root, "outside");
+  for (const dir of [nested, outside]) {
+    mkdirSync(dir);
+    git(dir, "init", "-q");
+  }
+  mkdirSync(join(w.project, "sub"));
+  writeFileSync(join(w.project, ".git", "info", "exclude"), "link\n");
+  symlinkSync(outside, join(w.project, "link"));
+  symlinkSync(w.project, join(w.root, "alias"));
+  const id = w.finished();
+  const d = w.open();
+  await d.cmd("strict on");
+  const at = (cwd: string | null) => w.registry.set(`worker${id}`, { runId: `run${id}`, cwd, agent: "worker", resumable: true });
+  at(w.project);
+  const revision = revisionIn(await d.call({ action: "review", id }));
+  const verify = { action: "verify", id, runId: `run${id}`, text: "ok", ...seen(revision) };
+  for (const cwd of [join(w.project, "link"), nested, outside, join(w.project, "gone"), null]) {
+    at(cwd);
+    await assert.rejects(d.call({ action: "review", id }), /in the parent checkout/, String(cwd));
+    await assert.rejects(d.call(verify), /in the parent checkout/, String(cwd));
+  }
+  for (const cwd of [join(w.root, "alias", "sub"), join(w.project, "sub")]) {
+    at(cwd);
+    await d.call({ action: "review", id });
+  }
+  await d.call(verify);
+});
+
+test("shared Claude Code work is refused before it starts, and before the policy is switched on over it", async t => {
+  const w = directing(t);
+  const ran = w.finished(null);
+  const d = w.open();
+  const [first, second] = [await d.call({ action: "create", title: "a", checks: ["x"], files: ["a"], depends: [ran] }), await d.call({ action: "create", title: "b", checks: ["x"], files: ["b"] })];
+  await d.call({ action: "queue", id: first, owner: "C", agent: "claude" });
+  assert.match(await d.cmd("strict review"), /T2 is queued: strict verification does not support Claude Code[^]*Nothing was changed/);
+  assert.equal(new Board(w.root).policy.verification, undefined);
+  await d.call({ action: "cancel", id: first });
+  assert.match(await d.cmd("strict on"), /Can't be verified under this policy: T1\./);
+  for (const action of ["assign", "queue"]) {
+    await assert.rejects(d.call({ action, id: second, owner: "C", agent: "claude" }), /does not support Claude Code agents/);
+  }
+  assert.equal(new Board(w.root).queue.length, 0);
+  assert.equal(new Board(w.root).attempt(second), undefined);
+  await d.call({ action: "queue", id: first, owner: "P", agent: "pi" });
+  assert.equal(new Board(w.root).queue.length, 1);
+});
+
+test("the launcher still refuses isolated Claude Code agents with the words the strict check looks for", () => {
+  const root = new URL("../pi-extension/subagents/", import.meta.url);
+  const launcher = readdirSync(root, { recursive: true, encoding: "utf8" })
+    .filter((f) => f.endsWith(".ts") && !f.startsWith("director"))
+    .map((f) => readFileSync(new URL(f, root), "utf8")).join("\n");
+  assert.match(launcher, /if \(cli === "claude"\) throw new Error\(`Isolated workspaces are not supported for Claude Code agents: /);
 });

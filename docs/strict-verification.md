@@ -36,6 +36,8 @@ director_task({action:'verify', id:'T1', runId:'…', revision:'…', text:'Chec
 
 The director gives the `reviewer` prompt to a new ordinary subagent. The extension reads the verdict from that worker's own result, not from the director, and records it only if the reviewer never worked on the task and names the latest run and the revision reviewed last. Each reviewer's last verdict counts, so a second reviewer can't outvote an objection: correct the task, or have the same reviewer look again. A review uses a worker slot and costs a model run.
 
+A verdict is saved before you are told about it. If it can't be put on the board, for example because another pi process holds or changed it, every strict verification is refused until it is, also after a restart. `review` and `verify` try again by themselves. If the message says to reload, `/reload` first. A result file that can't be read blocks too, since it could hold an objection; the message names it.
+
 ## When it is refused
 
 A refusal lists everything that is missing and changes nothing. Dependent tasks stay blocked.
@@ -45,6 +47,7 @@ A refusal lists everything that is missing and changes nothing. Dependent tasks 
 | Report missing, malformed or without checks; blocker; failed check | `correct(id, text)` on the original worker, then review the new run |
 | Checkout or commit changed since the review | `review` again and observe again. Earlier reviews don't count for the new revision |
 | Another shared task is running | Wait for it, or use `isolated:true` for parallel work |
+| A reviewer's result may be missing from the board | Follow the message, then `review` or `verify` again |
 | No review, or one that objects | `reviewer`, or correct the work |
 
 Evidence never carries over to another run. A saved strict verification whose evidence no longer adds up makes the board refuse to load.
@@ -52,7 +55,8 @@ Evidence never carries over to another run. A saved strict verification whose ev
 ## Limits
 
 - The extension checks that observations are complete, consistent and current. It can't tell whether the director really looked, whether your acceptance checks are good enough, or whether a reviewer was thorough. A wrong result can still pass weak checks.
-- Shared strict work needs Git, without submodules or nested repositories that aren't ignored, and a worker that ran inside the parent checkout. Changes to ignored files, dependencies, services or the environment go unnoticed. Test output that isn't ignored makes evidence stale.
+- Shared strict work needs Git, without submodules or nested repositories that aren't ignored, and a Pi worker whose directory really is in the parent checkout: symlinks are resolved, and another repository inside the project doesn't count. Changes to ignored files, dependencies, services or the environment go unnoticed. Test output that isn't ignored makes evidence stale.
+- **Claude Code agents** leave no record of where they ran, so shared tasks can't be assigned to them while a strict policy is on. It can't be switched on while such a task is queued; tasks they already work on are listed, and need a new Pi worker. They can still be reviewers.
 - The fingerprint reads every file that isn't ignored, on review and on verify. That can take a moment in a large repository.
 - Shared tasks can't be verified while another one runs. With many queued shared tasks, verification and what depends on it may wait for a quiet moment. `/heswiredin pause` creates one, but also holds new reviewers and test workers until you resume.
 - This is not a sandbox. A worker with a shell can edit the board file.
@@ -60,6 +64,6 @@ Evidence never carries over to another run. A saved strict verification whose ev
 
 ## Maintenance
 
-`director/strict.ts` holds the requirements, the shared fingerprint and the texts, `reports.ts` parses reports and reviews, and `Board.verify` enforces them; the same rules check saved boards on load. The policy is `policy.verification` in `director-tasks.json`; attempts have the optional fields `snapshot`, `reviews` and `strict`. Boards without them behave as before.
+`director/strict.ts` holds the requirements, the shared fingerprint and the texts, `reports.ts` parses reports and reviews, and `Board.verify` enforces them; the same rules check saved boards on load, which also refuses a review by anybody who worked on the task and a report for another task. Reviewer results stay in `director-results/`, marked `unapplied`, until the board has them. The policy is `policy.verification` in `director-tasks.json`; attempts have the optional fields `snapshot`, `reviews` and `strict`. Boards without them behave as before.
 
 Tests: `node --test test/director-strict.test.ts` and, from a Rex terminal, `node --test test/integration/director-strict.test.ts` (real pi and Rex, scripted models, no cost).

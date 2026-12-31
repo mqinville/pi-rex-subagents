@@ -9,7 +9,7 @@
  * revision they are about. None of them is an approval to integrate.
  */
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, readlinkSync } from "node:fs";
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { reviewInstructions, type Observation, type Report } from "./reports.ts";
 import { git, GitError } from "./worktree.ts";
@@ -44,6 +44,9 @@ export interface Review {
 
 /** The parts of an attempt that count. `revision` is the one `review` recorded last. */
 export interface Subject {
+  taskId: string;
+  /** Everybody who worked on the task, in this attempt or an earlier one. */
+  workers: string[];
   report?: Report;
   reportIssue?: string;
   revision?: string;
@@ -110,6 +113,18 @@ export function fingerprint(cwd: string): string {
   return `shared-${hash.digest("hex")}`;
 }
 
+/** Whether two directories are in the same checkout, whatever their paths look like. False if either isn't in one. */
+export function sameCheckout(a: string, b: string): boolean {
+  const checkout = (cwd: string) =>
+    git(realpathSync.native(cwd), "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir")
+      .split("\n").map((path) => realpathSync.native(path)).join("\n");
+  try {
+    return checkout(a) === checkout(b);
+  } catch {
+    return false;
+  }
+}
+
 // ── Requirements ────────────────────────────────────────────────────────────
 
 const normal = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim();
@@ -131,8 +146,9 @@ function unmet(checks: string[], observations: Observation[]): string[] {
 }
 
 /** What is wrong with the worker's report. */
-export function reportProblems({ report, reportIssue }: Subject): string[] {
+export function reportProblems({ taskId, report, reportIssue }: Subject): string[] {
   if (!report) return [`the worker's report is ${reportIssue ?? "missing"}`];
+  if (report.taskId !== taskId) return [`the worker's report is for another task (${report.taskId})`];
   const problems = report.blockers.map((b) => `the worker reported a blocker: ${b}`);
   if (!report.checks.some((c) => c.trim())) problems.push("the worker reported no checks");
   return problems;
@@ -170,6 +186,7 @@ export function strictProblems(policy: Verification, subject: Subject, checks: s
   // A review that objects counts whether or not one is required.
   const reviews = revision ? verdicts(subject, revision) : [];
   for (const review of reviews) {
+    if (subject.workers.includes(review.by)) problems.push(`the review by ${review.by} is not independent: ${review.by} worked on the task`);
     for (const problem of reviewProblems(review, checks)) problems.push(`the review by ${review.by} does not pass: ${problem}`);
   }
   if (policy === "review" && reviews.length === 0) problems.push("no independent review of this run and revision: use reviewer");
