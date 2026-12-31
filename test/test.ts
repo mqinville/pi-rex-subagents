@@ -1872,6 +1872,46 @@ describe("subagent-done.ts", () => {
       }
     });
 
+    it("leaves a failure behind when it ends with its question open, until the conversation goes on", async () => {
+      const dir = createTestDir();
+      const sessionFile = join(dir, "s.jsonl");
+      const inSession = (file: string) => ({ sessionManager: { getSessionFile: () => file } });
+      const { emit, ask, restore } = setupCapturingExtension(sessionFile);
+      try {
+        emit("agent_start");
+        await ask();
+        emit("session_shutdown", { reason: "reload" });
+        assert.ok(!existsSync(`${sessionFile}.exit`), "a reload is not an end");
+        assert.ok(existsSync(`${sessionFile}.asking`));
+
+        for (const reason of ["quit", "new"]) {
+          await ask();
+          emit("session_shutdown", { reason });
+          const record = (subagentsModule as any).__test__.interpretExitSidecar(JSON.parse(readFileSync(`${sessionFile}.exit`, "utf8")));
+          assert.equal(record.exitCode, 1);
+          assert.equal(record.errorMessage, "Worker exited with an unanswered question: v1 or v2?");
+          assert.ok(!existsSync(`${sessionFile}.asking`));
+          assert.ok(!existsSync(`${sessionFile}.ask`), "a resumed run does not repeat the question");
+          emit("agent_start", {}, inSession(join(dir, "another.jsonl")));
+          assert.ok(existsSync(`${sessionFile}.exit`), "a turn in another conversation answers nothing");
+          emit("agent_start", {}, inSession(sessionFile));
+          assert.ok(!existsSync(`${sessionFile}.exit`));
+        }
+
+        await ask();
+        emit("input");
+        emit("session_shutdown", { reason: "quit" });
+        assert.ok(!existsSync(`${sessionFile}.exit`), "an answered question is no failure");
+
+        writeFileSync(`${sessionFile}.exit`, JSON.stringify({ type: "error", errorMessage: "overloaded" }));
+        emit("agent_start", {}, inSession(sessionFile));
+        assert.ok(existsSync(`${sessionFile}.exit`), "other failures are kept");
+      } finally {
+        restore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it("exits when the reply arrives as a new turn (agent_start also clears the flag)", async () => {
       const dir = createTestDir();
       const { emit, ask, restore } = setupCapturingExtension(join(dir, "s.jsonl"));

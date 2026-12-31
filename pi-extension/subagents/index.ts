@@ -59,6 +59,7 @@ import { loadExtensionConfig } from "./config.ts";
 import {
   answerSummary,
   askingMarkerPath,
+  UNANSWERED,
   firstLine,
   formatAnswerForSubagent,
   formatAnswersForAgent,
@@ -957,6 +958,9 @@ function resolveResultPresentation(
     );
   }
 
+  if (result.errorMessage?.startsWith(UNANSWERED)) {
+    return `Sub-agent "${name}" failed after ${formatElapsed(result.elapsed)}: its session was closed before its question was answered.\n\n${result.summary}${sessionRef}`;
+  }
   if (result.errorMessage) {
     // Auto-retry exhausted or other agent-loop error. The subagent did not
     // produce a usable result — surface the underlying provider/network
@@ -3061,8 +3065,9 @@ function readErrorSidecar(sessionFile: string): string | null {
  * Interpret an `.exit` sidecar payload (written by the error path in
  * subagent-done.ts). Clean completions write no sidecar.
  *
- * Note: ask_question does NOT write a `.exit` sidecar — it keeps the session
+ * Note: ask_question itself does NOT write a `.exit` sidecar — it keeps the session
  * open and signals the parent via a separate `.ask` file (see deliverPendingQuestion).
+ * Only quitting before the answer does (UNANSWERED).
  */
 function interpretExitSidecar(data: any): { reason: "done" | "error"; exitCode: number; errorMessage?: string } {
   if (data?.type === "error") {
@@ -3110,6 +3115,7 @@ function outcomeDetail(result: SubagentResult): string | undefined {
   if (result.status === "completed") return undefined;
   if (result.status === "cancelled") return "its pane was closed before it finished";
   if (result.status === "lost") return "its pane disappeared and no exit was recorded";
+  if (result.errorMessage?.startsWith(UNANSWERED)) return result.errorMessage;
   if (result.errorMessage) return `provider/agent error: ${result.errorMessage}`;
   if (result.error) return result.error;
   return `exit code ${result.exitCode}`;
@@ -3196,7 +3202,8 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
   const exitCode = outcome.kind === "exited" ? outcome.exitCode : 0;
   const output = piSummary(sessionFile, running.entryCountBefore);
   const errorMessage = readErrorSidecar(sessionFile) ?? output.error ??
-    (running.director && existsSync(askingMarkerPath(sessionFile)) ? "Worker exited with an unanswered question" : undefined);
+    (running.director && existsSync(askingMarkerPath(sessionFile)) ? UNANSWERED : undefined);
+  const unanswered = !!errorMessage?.startsWith(UNANSWERED);
   const fallback = errorMessage
     ? `Subagent error: ${errorMessage}`
     : exitCode !== 0
@@ -3206,12 +3213,14 @@ async function assembleResult(running: RunningSubagent, outcome: WatchOutcome): 
       : running.entryCountBefore !== undefined
         ? "Resumed session exited without new output"
         : "Sub-agent exited without output";
-  const summary = output.text ?? fallback;
+  const summary = unanswered
+    ? `${errorMessage}${output.text ? `\n\nLast message before it stopped:\n\n${output.text}` : ""}`
+    : output.text ?? fallback;
   const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
   const subagentSessionId = running.resumedSessionId ?? (existsSync(sessionFile) ? getSessionId(sessionFile) : null);
 
   const failed = exitCode !== 0 || !!errorMessage;
-  if (failed) markFailed(running, errorMessage ? "provider/agent error" : `exit code ${exitCode}`);
+  if (failed) markFailed(running, unanswered ? "unanswered question" : errorMessage ? "provider/agent error" : `exit code ${exitCode}`);
   else await closePane();
 
   return {

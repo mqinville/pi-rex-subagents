@@ -230,6 +230,8 @@ The parent gets a `subagent_question` message with the question and the suggesti
 
 While the question is unanswered, the sub-agent reports its own [program status](https://www.superlogical.com/rex/docs/build/program-status) record (`id=pi-subagent.question`, `state=blocked`, `kind=question`, with the question's first line as the message), so Rex shows the pane as needing attention. The record clears as soon as an answer arrives by any route. pi's own working/done/error status (its root record) is untouched. The sub-agent also keeps a `<session>.asking` marker until it is answered; the parent watches it to notice an answer typed in the sub-agent's pane.
 
+If the sub-agent is quit before the question is answered, its run is reported as **failed** with the question, whatever its last message says. A director task then can't be verified; answer it with `correct`, or by messaging an ordinary sub-agent, and the same session continues.
+
 ### ask_user_question
 
 The orchestrator's way to ask *you* a clarifying question, like Claude Code's `AskUserQuestion`: a picker with 2–4 suggested answers plus **Other**. It is registered only in the main session; sub-agents never get it.

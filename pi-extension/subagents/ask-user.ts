@@ -55,6 +55,9 @@ export function askingMarkerPath(sessionFile: string): string {
   return `${sessionFile}.asking`;
 }
 
+/** How the outcome of a run that ended with its question open starts, in the `.exit` record and the result. */
+export const UNANSWERED = "Worker exited with an unanswered question";
+
 export const MAX_QUESTIONS = 4;
 export const MIN_OPTIONS = 2;
 export const MAX_OPTIONS = 4;

@@ -25,6 +25,8 @@ export interface WorkerScript {
   correction?: { marker: string; command: string };
   /** Reject the request after the command with this message, so the run fails. A corrected run succeeds. */
   fail?: string;
+  /** Call ask_question with this instead of running `command`. The report then claims success. A corrected run doesn't ask. */
+  ask?: string;
 }
 
 /** The `usage` object of a chat completion. */
@@ -64,12 +66,18 @@ export class ScriptedProvider {
   /** Step ID → tools declared to the parent model when it took the step. */
   readonly stepTools = new Map<string, string[]>();
   private readonly steps = new Map<string, ToolCall[]>();
+  private readonly reactions: Array<{ id: string; marker: string; calls: ToolCall[] }> = [];
   /** Reported for every worker reply. */
   workerUsage: Usage = { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 };
   private server: Server | undefined;
 
   addStep(id: string, calls: ToolCall[]): void {
     this.steps.set(id, calls);
+  }
+
+  /** Answer the first parent request whose latest message contains `marker` with `calls`, recorded as step `id`. */
+  addReaction(id: string, marker: string, calls: ToolCall[]): void {
+    this.reactions.push({ id, marker, calls });
   }
 
   /** Start listening and return the base URL for models.json. */
@@ -130,6 +138,12 @@ export class ScriptedProvider {
         return { calls: calls.map((call, i) => ({ ...call, id: callId(id, i) })) };
       }
     }
+    const latest = textOf(request.messages.at(-1));
+    const reaction = this.reactions.find((r) => !this.stepTools.has(r.id) && latest.includes(r.marker));
+    if (reaction) {
+      this.stepTools.set(reaction.id, request.tools);
+      return { calls: reaction.calls.map((call, i) => ({ ...call, id: callId(reaction.id, i) })) };
+    }
     return { text: "Noted." };
   }
 
@@ -143,6 +157,9 @@ export class ScriptedProvider {
     const command = corrected ? correction.command : worker.command;
     const lastUser = messages.findLastIndex((m) => m.role === "user");
     const output = messages.slice(lastUser + 1).find((m) => m.role === "tool");
+    if (!output && worker.ask && !corrected) {
+      return { calls: [{ id: `call_w${messages.length}`, name: "ask_question", args: { question: worker.ask } }] };
+    }
     if (!output) return { calls: [{ id: `call_w${messages.length}`, name: "bash", args: { command } }] };
 
     if (worker.fail && !corrected) return { failure: worker.fail };

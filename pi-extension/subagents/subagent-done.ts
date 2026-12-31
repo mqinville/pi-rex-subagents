@@ -15,6 +15,9 @@
  * While the question is unanswered the child reports its own OSC 7501 record
  * (`state=blocked`, `kind=question`) so Rex shows it as needing attention;
  * pi's own root record is left alone.
+ *
+ * Quitting with the question still open exits with code 0, so it leaves the
+ * same `.exit` record as a failed turn: the run failed, whatever it said last.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
@@ -22,7 +25,8 @@ import { Type } from "typebox";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createSubagentActivityRecorder } from "./activity.ts";
-import { askingMarkerPath } from "./ask-user.ts";
+import { askingMarkerPath, UNANSWERED } from "./ask-user.ts";
+import { samePath } from "./inbox.ts";
 import { InboxWorker } from "./inbox-worker.ts";
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
@@ -252,6 +256,7 @@ export default function (pi: ExtensionAPI) {
   let awaitingAnswer = false;
   /** Id of the latest question; the parent sends it back with an answer from its picker. */
   let questionId: string | undefined;
+  let questionText = "";
   // Whether our blocked/question record is currently shown in the terminal.
   let questionStatusShown = false;
   // Messages of the latest low-level run; agent_settled decides from them.
@@ -279,10 +284,43 @@ export default function (pi: ExtensionAPI) {
     try {
       const asked = JSON.parse(readFileSync(askingMarkerPath(process.env.PI_SUBAGENT_SESSION!), "utf8"));
       questionId = asked.id;
+      questionText = String(asked.question);
       awaitingAnswer = true;
       questionStatusShown = true;
-      statusWriter(formatQuestionStatus(String(asked.question), subagentName));
+      statusWriter(formatQuestionStatus(questionText, subagentName));
     } catch {}
+  }
+
+  /**
+   * This conversation ends (quit, or /new and the like) with the question open.
+   * The parent reads the record once the process is gone. If it can't be
+   * written, the marker stays, which the parent takes for the same.
+   */
+  function recordUnanswered(): void {
+    const sessionFile = process.env.PI_SUBAGENT_SESSION;
+    if (!sessionFile) return;
+    try {
+      writeFileSync(
+        `${sessionFile}.exit`,
+        JSON.stringify({ type: "error", unanswered: true, errorMessage: `${UNANSWERED}: ${questionText}` }),
+      );
+    } catch {
+      return;
+    }
+    // The outcome carries the question. Left behind, a resumed run would seem to ask it again.
+    try {
+      unlinkSync(`${sessionFile}.ask`);
+    } catch {}
+    clearQuestionStatus();
+  }
+
+  /** The conversation goes on after all: resumed by the parent, or reopened here with /resume. */
+  function clearUnanswered(current: string | undefined): void {
+    const sessionFile = process.env.PI_SUBAGENT_SESSION;
+    if (!sessionFile || (current && !samePath(current, sessionFile))) return;
+    try {
+      if (JSON.parse(readFileSync(`${sessionFile}.exit`, "utf8")).unanswered) unlinkSync(`${sessionFile}.exit`);
+    } catch {} // usually there is none
   }
 
   // Acknowledged messages from the parent. Accepting one answers an open
@@ -337,13 +375,14 @@ export default function (pi: ExtensionAPI) {
     recorder.beforeAgentStart();
   });
 
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event, ctx) => {
     agentStarted = true;
     // A new turn is starting — any pending ask_question has now been answered
     // (or superseded), so let auto-exit resume normally when this turn ends.
     awaitingAnswer = false;
     settle = undefined;
     clearQuestionStatus();
+    clearUnanswered(ctx?.sessionManager?.getSessionFile());
     recorder.agentStart();
     inbox?.runStarted();
   });
@@ -479,8 +518,9 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (event) => {
-    if ((event as any).reason === "reload" && awaitingAnswer) statusWriter(formatQuestionClear());
-    else clearQuestionStatus();
+    if (!awaitingAnswer) clearQuestionStatus();
+    else if ((event as any).reason === "reload") statusWriter(formatQuestionClear());
+    else recordUnanswered();
     recorder.sessionShutdown((event as any).reason);
     inbox?.shutdown((event as any).reason);
   });
@@ -562,6 +602,7 @@ export default function (pi: ExtensionAPI) {
             .map((o) => (o.description ? { label: o.label, description: o.description } : { label: o.label }))
         : [];
       questionId = randomUUID();
+      questionText = params.question;
       const askData = {
         id: questionId,
         name: process.env.PI_SUBAGENT_NAME ?? "subagent",
